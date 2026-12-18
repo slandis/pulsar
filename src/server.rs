@@ -333,8 +333,11 @@ async fn chat(State(app): State<Arc<App>>, Json(b): Json<Body>) -> Result<Respon
     tokio::spawn(async move {
         let chunk = |delta: Value, finish: Value| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
         let mut n = 0;
+        // The role goes out with the first text, not at once: clients take the first chunk to mean the prompt has been read
+        let mut begun = false;
+        let mut begin = || std::mem::replace(&mut begun, true) || tx.send(chunk(json!({"role": "assistant", "content": ""}), Value::Null)).is_ok();
         let mut send = |ps: Vec<Piece>| {
-            ps.into_iter().all(|p| {
+            (ps.is_empty() || begin()) && ps.into_iter().all(|p| {
                 let d = match p {
                     Piece::Content(s) => json!({"content": s}),
                     Piece::Reasoning(s) => json!({"reasoning_content": s}),
@@ -346,7 +349,6 @@ async fn chat(State(app): State<Arc<App>>, Json(b): Json<Body>) -> Result<Respon
                 tx.send(chunk(d, Value::Null)).is_ok()
             })
         };
-        let _ = tx.send(chunk(json!({"role": "assistant", "content": ""}), Value::Null));
         loop {
             // a client that leaves closes `tx`; dropping `rx` then stops the engine
             let m = tokio::select! { m = rx.recv() => m, _ = tx.closed() => return };
@@ -358,6 +360,7 @@ async fn chat(State(app): State<Arc<App>>, Json(b): Json<Body>) -> Result<Respon
                 }
                 Some(Msg::Done { finish, prompt, cached, generated }) => {
                     send(parser.finish());
+                    begin();   // an answer without any text
                     let _ = tx.send(chunk(json!({}), json!(if n > 0 { "tool_calls" } else { finish })));
                     if with_usage {
                         let _ = tx.send(json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": usage(prompt, cached, generated)}));
