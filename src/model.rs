@@ -364,13 +364,18 @@ pub struct Loaded {
     pub shares: Vec<Option<Share>>,
 }
 
-pub fn load(g: &Gguf, cfg: &Config, gpus: Vec<Gpu>, mtp: bool, df: Option<&Gguf>, share: bool) -> Result<Vec<Loaded>> {
+/// The DFlash drafter's time on the last card, as bytes of layers that take as long. Measured with 3 to 6 requests at once.
+const DRAFTER_LOAD: usize = 1600 << 20;
+
+pub fn load(g: &Gguf, cfg: &Config, gpus: Vec<Gpu>, mtp: bool, df: Option<&Gguf>, share: bool, parallel: usize) -> Result<Vec<Loaded>> {
     let one = |l: usize| bytes_of(g, &g.names().filter(|n| n.starts_with(&format!("blk.{l}."))).cloned().collect::<Vec<_>>());
     let layer_bytes = (0..cfg.layers).map(one).collect::<Result<Vec<_>>>()?;
     let head_bytes = bytes_of(g, &["output.weight".into()])? + if mtp { one(cfg.layers)? } else { 0 } + df.map_or(Ok(0), dflash::bytes)?;
     let tapped = df.map_or(Ok(vec![]), |d| dflash::check(d, cfg))?;
     let n = gpus.len().min(cfg.layers);
-    let parts = split(&layer_bytes, head_bytes, n);
+    // Several requests keep all cards busy at once, and the last one also runs the DFlash drafter: it gets two layers fewer
+    let busy = if parallel > 1 && df.is_some() { DRAFTER_LOAD } else { 0 };
+    let parts = split(&layer_bytes, head_bytes + busy, n);
     ensure!(parts[0].contains(&cfg.ple_layer), "the engram layer {} must be on the first card", cfg.ple_layer);
     // A card's share of the others' experts, beside its own layers: only when every card has room left for a long context
     let experts = |l: usize| bytes_of(g, &["gate", "up", "down"].map(|n| format!("blk.{l}.ffn_{n}_exps.weight")));

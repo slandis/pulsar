@@ -146,15 +146,26 @@ impl Weights {
     }
 }
 
-/// The drafter's memory, on the last card.
-pub struct Dflash {
-    pub w: Weights,
-    /// the rings hold positions lo..hi from the model's own layers
+/// What it keeps of one conversation.
+pub struct Rings {
+    /// they hold positions lo..hi from the model's own layers
     lo: usize,
     hi: usize,
     /// [LAYERS][RING][2][128], f16
     pub k: Buf,
     pub v: Buf,
+}
+impl Rings {
+    pub fn new(g: &Gpu) -> Result<Self> {
+        let ring = || g.zeros(LAYERS * RING * 256 * 2);
+        Ok(Rings { lo: 0, hi: 0, k: ring()?, v: ring()? })
+    }
+}
+
+/// The drafter's memory, on the last card.
+pub struct Dflash {
+    pub w: Weights,
+    pub rings: Rings,
     xin: Buf,
     kvy: Buf,
     emb: Buf,
@@ -186,15 +197,11 @@ impl Dflash {
     /// `mask`: the mask token's embedding. `head_rows`: how much of the model's vocabulary drafts come from.
     pub fn new(g: &Gpu, w: Weights, chunk: usize, mask: &[f32], head_rows: usize) -> Result<Self> {
         let f = |n: usize| g.alloc(n * BLOCK * F);
-        let ring = || g.zeros(LAYERS * RING * 256 * 2);
         let top = |blocks: usize| Ok::<_, anyhow::Error>((f(blocks * TOP)?, f(blocks * TOP)?));
         ensure!(head_rows <= 256 * 384, "too many draft tokens for df_top");
         Ok(Dflash {
             w,
-            lo: 0,
-            hi: 0,
-            k: ring()?,
-            v: ring()?,
+            rings: Rings::new(g)?,
             xin: g.alloc(chunk * N * F)?,
             kvy: g.alloc(chunk * LAYERS * 512 * F)?,
             emb: g.alloc(N * F)?,
@@ -222,35 +229,35 @@ impl Dflash {
         })
     }
     pub fn reset(&mut self) {
-        (self.lo, self.hi) = (0, 0);
+        (self.rings.lo, self.rings.hi) = (0, 0);
     }
     /// The model goes on from `pos`: what the rings hold from there on is of tokens taken back.
     pub fn back_to(&mut self, pos: usize) {
-        self.hi = self.hi.min(pos);
+        self.rings.hi = self.rings.hi.min(pos);
     }
     /// The first position a row at `pos` sees, when the rings reach up to it.
     pub fn from(&self, pos: usize) -> Option<usize> {
-        (self.lo <= pos && pos <= self.hi).then_some(self.lo)
+        (self.rings.lo <= pos && pos <= self.rings.hi).then_some(self.rings.lo)
     }
     /// Takes the pass's tokens into the rings. feat: the sum over the taps, [tb][N][TB].
     pub fn take(&mut self, p: &Pass, feat: &Buf) -> Result<()> {
         let w = &self.w;
-        if p.pos < self.lo || p.pos > self.hi {
-            self.lo = p.pos; // tokens in between were not taken
+        if p.pos < self.rings.lo || p.pos > self.rings.hi {
+            self.rings.lo = p.pos; // tokens in between were not taken
         }
-        self.hi = p.pos + p.t;
-        self.lo = self.lo.max(self.hi.saturating_sub(RING));
+        self.rings.hi = p.pos + p.t;
+        self.rings.lo = self.rings.lo.max(self.rings.hi.saturating_sub(RING));
         launch!(p.g, &p.k("df_rms"), (p.tbs, 1), 512; feat, &w.norm, &self.xin)?;
         p.mm(&w.kv, 1, self.xin.ptr, self.kvy.ptr)?;
-        launch!(p.g, &p.k("df_kv"), (4 * LAYERS, p.t), 64; &self.kvy, LAYERS * 512, 0, &w.k_norm, &self.k, &self.v, p.pos)
+        launch!(p.g, &p.k("df_kv"), (4 * LAYERS, p.t), 64; &self.kvy, LAYERS * 512, 0, &w.k_norm, &self.rings.k, &self.rings.v, p.pos)
     }
     /// Runs the block for a token at p.pos with embedding `emb` (written by the caller's closure) and waits. `p`: 8 tokens in
     /// one block of 8. Then `choices` gives the drafts. False when the rings do not reach up to the token.
     pub fn block(&mut self, p: &Pass, head: &Mat, groups: usize, emb: impl FnOnce(&mut [f32])) -> Result<bool> {
         let Some(lo) = self.from(p.pos) else { return Ok(false) };
         // the block's own rows go into the rings after the context
-        self.lo = lo.max((p.pos + BLOCK).saturating_sub(RING));
-        let (g, w, lo) = (p.g, &self.w, self.lo);
+        self.rings.lo = lo.max((p.pos + BLOCK).saturating_sub(RING));
+        let (g, w, lo) = (p.g, &self.w, self.rings.lo);
         emb(&mut self.h_emb[..]);
         g.put(self.emb.ptr, &self.h_emb[..])?;
         launch!(g, "df_in", (64, 1), 64; &self.emb, &self.mask, &self.x)?;
@@ -262,8 +269,8 @@ impl Dflash {
             launch!(g, "df_conv", (64, 1), 64; &self.xn, &self.shift, &b.attn_base, 0, none, &self.c)?;
             p.mm(&b.qkv, 1, self.c.ptr, self.y.ptr)?;
             launch!(g, "df_q", (16, BLOCK), 64; &self.y, &b.q_norm, &self.q, p.pos)?;
-            launch!(g, "df_kv_8", (4, BLOCK), 64; &self.y, N + 512, N, w.k_norm.ptr + (l * 128 * F) as u64, ring(&self.k), ring(&self.v), p.pos)?;
-            launch!(g, "df_attn", (2 * PARTS, BLOCK), 64; &self.q, ring(&self.k), ring(&self.v), p.pos, lo, PARTS, &self.a, &self.ml)?;
+            launch!(g, "df_kv_8", (4, BLOCK), 64; &self.y, N + 512, N, w.k_norm.ptr + (l * 128 * F) as u64, ring(&self.rings.k), ring(&self.rings.v), p.pos)?;
+            launch!(g, "df_attn", (2 * PARTS, BLOCK), 64; &self.q, ring(&self.rings.k), ring(&self.rings.v), p.pos, lo, PARTS, &self.a, &self.ml)?;
             launch!(g, "df_fin", (16, BLOCK), 64; &self.a, &self.ml, &self.ao, PARTS)?;
             p.mm(&b.out, 1, self.ao.ptr, self.o.ptr)?;
             launch!(g, "df_conv", (64, 1), 64; &self.o, &self.shift, &b.attn_base, 1, &self.x, &self.x)?;

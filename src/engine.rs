@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use std::cell::{Cell, RefCell};
 
 const F: usize = 4; // bytes of an f32
-const INBOX: usize = 2; // chunks that can wait between two cards
+const INBOX: usize = 2; // chunks of one conversation that can wait between two cards
 const FEED: usize = 3; // chunks of host input in flight
 const ATTN_PARTS: usize = 16;
 const CHUNK_ROOT: f32 = 32.0; // tokens: see `chunk_for`
@@ -46,6 +46,21 @@ enum Cache {
         inp: [Buf; 2],
     },
     Attn { k: Buf, v: Buf, idx_raw: Buf, idx_pool: Buf },
+}
+
+impl Cache {
+    fn new(g: &Gpu, attn: bool, ctx: usize) -> Result<Self> {
+        Ok(if attn {
+            Cache::Attn { k: g.zeros(ctx * 1024)?, v: g.zeros(ctx * 1024)?, idx_raw: g.zeros(ctx * 256)?, idx_pool: g.zeros(ctx * 64)? }
+        } else {
+            let (conv, inp) = (8192 * STW * F, WINDOW * GC * F);
+            Cache::Gdn { s: g.zeros(32 * 128 * 128 * F)?, conv: [g.zeros(conv)?, g.zeros(conv)?], inp: [g.zeros(inp)?, g.zeros(inp)?] }
+        })
+    }
+}
+/// The engram layer's past inputs; the two swap roles every call.
+fn new_hist(g: &Gpu) -> Result<[Buf; 2]> {
+    Ok([g.zeros((8 + WINDOW) * D * F)?, g.zeros((8 + WINDOW) * D * F)?])
 }
 
 /// Activations, sized for one chunk.
@@ -147,11 +162,12 @@ struct Team<'a> {
 }
 
 struct Inbox {
-    buf: [Buf; INBOX],
+    /// INBOX for every conversation
+    buf: Vec<Buf>,
     /// the sum over the drafter's taps so far
-    feat: Option<[Buf; INBOX]>,
+    feat: Option<Vec<Buf>>,
     /// recorded by this card once it has copied a chunk out
-    taken: [Event; INBOX],
+    taken: Vec<Event>,
 }
 
 struct Out {
@@ -190,7 +206,7 @@ struct Card {
     /// every other card
     inbox: Option<Inbox>,
     /// recorded by this card once a chunk is in the next card's inbox
-    sent: [Event; INBOX],
+    sent: Vec<Event>,
     /// last card
     head: Option<(model::Head, Out)>,
     mtp: Option<MtpMem>,
@@ -239,8 +255,47 @@ pub struct Guess {
     pub shares: Vec<f32>,
 }
 
+/// One conversation's memory on one card: trades places with the fields of `Card` that bear the same names.
+struct Part {
+    caches: Vec<Cache>,
+    hist: Option<[Buf; 2]>,
+    /// the draft layer's cache, its `h0` and `upto`
+    mtp: Option<(Cache, Buf, usize)>,
+    rings: Option<dflash::Rings>,
+}
+
+/// A conversation that is not the selected one: what `Engine` holds of the selected one in the fields named alike.
+struct Parked {
+    slot: usize,
+    parts: Vec<Part>,
+    tokens: Vec<i32>,
+    tap_from: usize,
+    flip: usize,
+    tail: Tail,
+    flight: Option<Flight>,
+}
+
+/// A pass on its way through the cards.
+#[derive(Clone, Copy)]
+struct Flight {
+    t: usize,
+    tb: usize,
+    pos: usize,
+    want: Want,
+    /// where it waits between two cards, and its host buffers
+    inbox: usize,
+    feed: usize,
+    flip: usize,
+    tail: Tail,
+    tapped: bool,
+    /// the last card has its work too
+    landing: bool,
+}
+
 /// A copy of the recurrent state after `pos` tokens, on the cards. K/V needs none: it is stored by position.
 struct Snapshot {
+    /// the conversation whose K/V it goes with
+    slot: usize,
     bufs: Vec<Vec<Buf>>,
     tail: Tail,
     tokens: Vec<i32>,
@@ -273,6 +328,15 @@ pub struct Engine {
     flip: usize,
     tail: Tail,
     seq: usize,
+    /// the selected conversation; the fields above and the cards' caches are its own
+    slot: usize,
+    parked: Vec<Parked>,
+    /// its pass that has yet to run on the last card
+    flight: Option<Flight>,
+    /// when each conversation was last selected
+    used: Vec<u64>,
+    /// no other conversation has work on the cards, so a window may use all of them at once
+    pub alone: bool,
     snaps: Vec<Snapshot>,
     clock: u64,
 }
@@ -282,6 +346,8 @@ pub struct Options {
     pub chunk: usize,
     pub engram_in_ram: bool,
     pub snapshots: usize,
+    /// conversations that can be under way at once, each with its own context
+    pub parallel: usize,
     /// see `Engine`; the draft layer is loaded unless `drafts` is 0
     pub drafts: usize,
     pub draft_min: f32,
@@ -300,6 +366,11 @@ pub enum Want {
     Logits,
 }
 
+/// Whether a conversation of `toks` can go on from the state after `known`.
+fn fits(known: &[i32], toks: &[i32]) -> bool {
+    !known.is_empty() && known.len() < toks.len() && toks.starts_with(known)
+}
+
 /// Device bytes a position costs on a card with `attn` attention layers.
 fn ctx_bytes(attn: usize) -> usize {
     attn * (2 * 1024 + 256 + 64)
@@ -312,7 +383,7 @@ impl Engine {
         // the table and the weights load side by side
         let (tables, loaded) = std::thread::scope(|s| {
             let t = s.spawn(|| Tables::load(g, &cfg, opt.engram_in_ram));
-            let l = model::load(g, &cfg, gpus, opt.drafts > 0 && cfg.mtp, df, opt.split_from > 0);
+            let l = model::load(g, &cfg, gpus, opt.drafts > 0 && cfg.mtp, df, opt.split_from > 0, opt.parallel);
             (t.join().expect("the engram loader panicked"), l)
         });
         let (tables, loaded) = (tables?, loaded?);
@@ -323,18 +394,23 @@ impl Engine {
         } else {
             None
         };
-        let cards = loaded.into_iter().enumerate().map(|(i, l)| Card::new(l, &cfg, i == 0, max_ctx, opt.chunk, &tables)).collect::<Result<Vec<_>>>()?;
+        let cards = loaded.into_iter().enumerate().map(|(i, l)| Card::new(l, &cfg, i == 0, max_ctx, opt.chunk, opt.parallel, &tables)).collect::<Result<Vec<_>>>()?;
         for c in &cards {
             c.gpu.sync()?;
         }
-        let mut e = Engine { cfg, max_ctx, chunk: opt.chunk, drafts: opt.drafts, draft_min: opt.draft_min, draft_gain: opt.draft_gain, lookup: opt.lookup, block_from: opt.block_from, tap_from: 0, split_from: opt.split_from, exchange, cards, tables, tokens: vec![], flip: 0, tail: Tail::default(), seq: 0, snaps: vec![], clock: 0 };
+        let mut e = Engine { cfg, max_ctx, chunk: opt.chunk, drafts: opt.drafts, draft_min: opt.draft_min, draft_gain: opt.draft_gain, lookup: opt.lookup, block_from: opt.block_from, tap_from: 0, split_from: opt.split_from, exchange, cards, tables, tokens: vec![], flip: 0, tail: Tail::default(), seq: 0, slot: 0, parked: vec![], flight: None, used: vec![0; opt.parallel], alone: true, snaps: vec![], clock: 0 };
+        for slot in 1..opt.parallel {
+            let parts = e.cards.iter().map(|c| c.part(&e.cfg, max_ctx)).collect::<Result<_>>()?;
+            e.parked.push(Parked { slot, parts, tokens: vec![], tap_from: 0, flip: 0, tail: Tail::default(), flight: None });
+        }
+        e.sync()?;
         for _ in 0..opt.snapshots {
             match e.new_snapshot() {
                 Ok(s) => e.snaps.push(s),
                 Err(_) => break, // VRAM is full: fewer snapshots
             }
         }
-        eprintln!("{n} card(s), context {max_ctx} tokens, prompt chunk {}, {} snapshots", opt.chunk, e.snaps.len());
+        eprintln!("{n} card(s), {} conversation(s) at once, context {max_ctx} tokens each, prompt chunk {}, {} snapshots", opt.parallel, opt.chunk, e.snaps.len());
         Ok(e)
     }
     fn choose_ctx(cfg: &Config, cards: &[Loaded], opt: &Options) -> Result<usize> {
@@ -342,14 +418,16 @@ impl Engine {
         for c in cards {
             let attn = c.layers.iter().filter(|l| cfg.attn[l.index]).count() + c.mtp.is_some() as usize;
             // activations: ~210 KiB a chunk token; snapshots: ~2.2 MiB a layer
-            let fixed = opt.chunk * ((230 << 10) + if c.mtp.is_some() { 76 << 10 } else { 0 } + if c.taps.is_some() { 100 << 10 } else { 0 }) + (opt.snapshots * c.layers.len() * 9 / 4 + 512) * (1 << 20);
+            let fixed = opt.chunk * ((230 << 10) + if c.mtp.is_some() { 76 << 10 } else { 0 } + if c.taps.is_some() { 100 << 10 } else { 0 }) + (opt.snapshots * c.layers.len() * 9 / 4 + 512) * (1 << 20)
+                // each further conversation: its recurrent states, the drafter's rings, its chunks between two cards
+                + (opt.parallel - 1) * (c.layers.len() * (7 << 19) + if c.dflash.is_some() { 84 << 20 } else { 0 } + INBOX * opt.chunk * (40 << 10));
             let free = c.gpu.mem()?.0.saturating_sub(fixed);
             // the index scores take a quarter float a position for every chunk token
-            most = most.min(free / (ctx_bytes(attn) + opt.chunk));
+            most = most.min(free / (opt.parallel * ctx_bytes(attn) + opt.chunk));
         }
         let most = (most / 1024 * 1024).min(cfg.ctx_train);
         match opt.max_ctx {
-            Some(c) if c > most => bail!("a context of {c} tokens does not fit; at most {most} with these cards and a chunk of {}", opt.chunk),
+            Some(c) if c > most => bail!("a context of {c} tokens does not fit; at most {most} for each of {} conversation(s) with these cards and a chunk of {}", opt.parallel, opt.chunk),
             Some(c) => Ok(c.max(1024).next_multiple_of(1024)),
             None => {
                 ensure!(most >= 2048, "no VRAM left for a context");
@@ -366,6 +444,7 @@ impl Engine {
         if let Some(x) = &mut self.exchange {
             x.bad[0] = 0;
         }
+        self.flight = None;
         self.tokens.clear();
         self.tap_from = 0;
         self.flip = 0;
@@ -385,9 +464,48 @@ impl Engine {
         Ok(())
     }
 
+    pub fn parallel(&self) -> usize {
+        self.used.len()
+    }
+    /// Makes conversation `slot` the one the other calls are about. Work already handed to the cards goes on.
+    pub fn select(&mut self, slot: usize) {
+        use std::mem::swap;
+        self.clock += 1;
+        self.used[slot] = self.clock;
+        let Some(p) = self.parked.iter_mut().find(|p| p.slot == slot) else { return };
+        for (c, q) in self.cards.iter_mut().zip(&mut p.parts) {
+            swap(&mut c.caches, &mut q.caches);
+            if let (Some(a), Some(b)) = (&mut c.ple, &mut q.hist) {
+                swap(&mut a.hist, b);
+            }
+            if let (Some(a), Some(b)) = (&mut c.mtp, &mut q.mtp) {
+                swap(&mut a.cache, &mut b.0);
+                swap(&mut a.h0, &mut b.1);
+                swap(&mut a.upto, &mut b.2);
+            }
+            if let (Some(a), Some(b)) = (&mut c.dflash, &mut q.rings) {
+                swap(&mut a.rings, b);
+            }
+        }
+        swap(&mut self.slot, &mut p.slot);
+        swap(&mut self.tokens, &mut p.tokens);
+        swap(&mut self.tap_from, &mut p.tap_from);
+        swap(&mut self.flip, &mut p.flip);
+        swap(&mut self.tail, &mut p.tail);
+        swap(&mut self.flight, &mut p.flight);
+    }
+    /// Of the conversations in `free`, the one that knows most of how `toks` starts; else the one left alone longest.
+    pub fn slot_for(&self, toks: &[i32], free: &[usize]) -> Option<usize> {
+        let knows = |slot: usize| {
+            let live = if slot == self.slot { &self.tokens } else { &self.parked.iter().find(|p| p.slot == slot).unwrap().tokens };
+            let own = live.len() < toks.len() && toks.starts_with(live);
+            self.known(slot, live, toks).map_or(0, |i| self.snaps[i].tokens.len()).max(if own { live.len() } else { 0 })
+        };
+        free.iter().copied().max_by_key(|s| (knows(*s), std::cmp::Reverse(self.used[*s])))
+    }
     /// The chunk a prompt of n tokens is read in. Larger ones cost less a token, but the last card idles while the first
     /// chunk is on its way to it, and the first card while the last chunk is: the best size grows with the root of n.
-    fn chunk_for(&self, n: usize) -> usize {
+    pub fn chunk_for(&self, n: usize) -> usize {
         let waits = self.cards.len() - 1;
         if waits == 0 {
             return self.chunk;
@@ -398,15 +516,9 @@ impl Engine {
     /// Reads `toks` without producing logits. `progress(done)` after each chunk is handed out; false stops.
     pub fn read(&mut self, toks: &[i32], mut progress: impl FnMut(usize) -> bool) -> Result<bool> {
         let mut done = 0;
-        self.tap_from = (self.tokens.len() + toks.len()).saturating_sub(dflash::SEEN + WINDOW);
+        self.expect(toks.len());
         for part in toks.chunks(self.chunk_for(toks.len())) {
-            if part.len() >= 4 {
-                self.run(part, 16, Want::Nothing)?;
-            } else {
-                for t in part {
-                    self.run(&[*t], 1, Want::Nothing)?;
-                }
-            }
+            self.read_part(part)?;
             done += part.len();
             if !progress(done) {
                 self.sync()?;
@@ -414,6 +526,48 @@ impl Engine {
             }
         }
         Ok(true)
+    }
+    /// `n` more prompt tokens are about to be read.
+    pub fn expect(&mut self, n: usize) {
+        self.tap_from = (self.tokens.len() + n).saturating_sub(dflash::SEEN + WINDOW);
+    }
+    /// Reads up to a chunk of them; does not wait.
+    pub fn read_part(&mut self, part: &[i32]) -> Result<()> {
+        if part.len() >= 4 {
+            return self.run(part, 16, Want::Nothing);
+        }
+        part.iter().try_for_each(|t| self.run(&[*t], 1, Want::Nothing))
+    }
+    /// Starts a pass over part of a prompt (`Want::Nothing`, 4 tokens or more) or over a token and its drafts, on all cards but
+    /// the last. `approach` gives the last card its part, and `land` waits for the result.
+    pub fn launch(&mut self, toks: &[i32], want: Want) -> Result<()> {
+        ensure!(self.flight.is_none(), "a pass is still under way");
+        let tb = match toks.len() {
+            _ if want == Want::Nothing => 16,
+            1 => 1,
+            n => width(n),
+        };
+        let f = self.enter(toks, tb, want)?;
+        self.through(&f, 0..self.cards.len() - 1, false)?;
+        self.flight = Some(f);
+        Ok(())
+    }
+    /// Until `land`, nothing else may run on the last card: `best`, `keep` and `guess` need what the pass leaves there.
+    pub fn approach(&mut self) -> Result<()> {
+        if let Some(f) = self.flight.filter(|f| !f.landing) {
+            let n = self.cards.len();
+            self.through(&f, n - 1..n, false)?;
+            self.flight = Some(Flight { landing: true, ..f });
+        }
+        Ok(())
+    }
+    /// Finishes what `launch` began. Waits for the result when there is one to wait for.
+    pub fn land(&mut self) -> Result<()> {
+        self.approach()?;
+        match self.flight.take() {
+            Some(f) if f.want != Want::Nothing => self.cards.last().unwrap().gpu.sync(),
+            _ => Ok(()),
+        }
     }
     /// Runs one token and waits for it.
     pub fn step(&mut self, tok: i32, want: Want) -> Result<()> {
@@ -464,7 +618,7 @@ impl Engine {
         }
         d[0].1 = d[0].1.max(sure);
         // as many as bring the most tokens for the time a window takes
-        let cost = if self.exchange.is_some() { &COST_SPLIT } else { &COST };
+        let cost = if self.exchange.is_some() && self.alone { &COST_SPLIT } else { &COST };
         let (mut chance, mut tokens, mut best, mut n) = (1.0, 0.0, 0.0, 0);
         for (i, c) in d.iter().enumerate() {
             chance *= c.1;
@@ -618,6 +772,12 @@ impl Engine {
     }
 
     fn run(&mut self, toks: &[i32], tb: usize, want: Want) -> Result<()> {
+        ensure!(self.flight.is_none(), "a pass is still under way");
+        let f = self.enter(toks, tb, want)?;
+        self.through(&f, 0..self.cards.len(), self.alone)
+    }
+    /// Takes the tokens in; `through` then runs them.
+    fn enter(&mut self, toks: &[i32], tb: usize, want: Want) -> Result<Flight> {
         let (t, pos) = (toks.len(), self.tokens.len());
         ensure!(pos + t <= self.max_ctx, "the context is full ({} tokens)", self.max_ctx);
         if let Some(b) = toks.iter().find(|x| **x < 0 || **x as usize >= self.cfg.vocab) {
@@ -627,11 +787,17 @@ impl Engine {
             d.back_to(pos);
         }
         self.tokens.extend_from_slice(toks);
-        let (slot, feed) = (self.seq % INBOX, self.seq % FEED);
+        let f = Flight { t, tb, pos, want, inbox: self.slot * INBOX + self.seq % INBOX, feed: self.seq % FEED, flip: self.flip, tail: self.tail, tapped: pos + t > self.tap_from, landing: false };
         self.seq += 1;
+        self.flip ^= 1;
+        self.tail = if tb == 4 || tb == 8 { Tail { pending: t, off: t, skip: 0, window: t, width: tb } } else { Tail::default() };
+        Ok(f)
+    }
+    /// Hands the pass's work on some of the cards to them. `split`: windows may use all cards for their experts.
+    fn through(&mut self, f: &Flight, on: std::ops::Range<usize>, split: bool) -> Result<()> {
+        let Flight { t, tb, pos, want, inbox: slot, feed, flip, tail, tapped, .. } = *f;
         let bytes = t.next_multiple_of(tb) * D * F;
-        let tapped = pos + t > self.tap_from;
-        for i in 0..self.cards.len() {
+        for i in on {
             let (before, rest) = self.cards.split_at_mut(i);
             let (c, next) = rest.split_first_mut().unwrap();
             c.gpu.bind()?;
@@ -654,13 +820,13 @@ impl Engine {
                 2
             };
             let team = match &self.exchange {
-                Some(x) if (tb == 4 || tb == 8) && t >= self.split_from => {
+                Some(x) if split && (tb == 4 || tb == 8) && t >= self.split_from => {
                     let others = before.iter().enumerate().chain(next.iter().enumerate().map(|(k, c)| (i + 1 + k, c))).collect();
                     Some(Team { x, cards: i + 1 + next.len(), home: i, others })
                 }
                 _ => None,
             };
-            c.forward(t, tb, pos, mode, self.flip, self.tail, want, tapped, team.as_ref())?;
+            c.forward(t, tb, pos, mode, flip, tail, want, tapped, team.as_ref())?;
             if let (true, Some(m)) = (tapped, &c.taps) {
                 let p = Pass { g: &c.gpu, sc: &c.sc, t, tb, tbs: t.div_ceil(tb), pos };
                 p.tap_sum(m)?;
@@ -672,7 +838,7 @@ impl Engine {
                 // its cache follows the model's, except where `draft` has been already
                 let p = Pass { g: &c.gpu, sc: &c.sc, t, tb, tbs: t.div_ceil(tb), pos };
                 if m.upto < pos + t {
-                    m.put(&c.gpu, t, |i, o| self.tables.embed(toks[i], o))?;
+                    m.put(&c.gpu, t, |i, o| self.tables.embed(self.tokens[pos + i], o))?;
                     p.mtp_read(m)?;
                     m.upto = pos + t;
                 } else {
@@ -689,8 +855,6 @@ impl Engine {
                 c.gpu.record(&c.sent[slot])?;
             }
         }
-        self.flip ^= 1;
-        self.tail = if tb == 4 || tb == 8 { Tail { pending: t, off: t, skip: 0, window: t, width: tb } } else { Tail::default() };
         Ok(())
     }
     /// Brings the recurrent states up to the last token.
@@ -717,7 +881,7 @@ impl Engine {
     // ------------------------------------------------------------ snapshots
     fn new_snapshot(&self) -> Result<Snapshot> {
         let bufs = self.cards.iter().map(|c| c.live(0).iter().map(|b| c.gpu.alloc(b.bytes)).collect()).collect::<Result<_>>()?;
-        Ok(Snapshot { bufs, tail: Tail::default(), tokens: vec![], used: 0 })
+        Ok(Snapshot { slot: 0, bufs, tail: Tail::default(), tokens: vec![], used: 0 })
     }
     /// Keeps the recurrent state as it is now, in place of the snapshot used longest ago.
     pub fn save(&mut self) -> Result<()> {
@@ -726,7 +890,7 @@ impl Engine {
         }
         self.settle()?;
         self.clock += 1;
-        let i = match self.snaps.iter().position(|s| s.tokens == self.tokens) {
+        let i = match self.snaps.iter().position(|s| s.slot == self.slot && s.tokens == self.tokens) {
             Some(i) => i,
             None => (0..self.snaps.len()).min_by_key(|i| self.snaps[*i].used).unwrap(),
         };
@@ -737,20 +901,25 @@ impl Engine {
                 c.gpu.copy(d.ptr, b.ptr, b.bytes)?;
             }
         }
+        s.slot = self.slot;
         s.tail = Tail { window: 0, ..self.tail };
         s.tokens.clone_from(&self.tokens);
         s.used = self.clock;
         Ok(())
     }
+    /// The longest snapshot of conversation `slot`, which holds the tokens `live`, that `toks` starts with. A snapshot's K/V is
+    /// only there while the live tokens still start with the snapshot's.
+    fn known(&self, slot: usize, live: &[i32], toks: &[i32]) -> Option<usize> {
+        (0..self.snaps.len())
+            .filter(|i| self.snaps[*i].slot == slot && fits(&self.snaps[*i].tokens, toks) && live.starts_with(&self.snaps[*i].tokens))
+            .max_by_key(|i| self.snaps[*i].tokens.len())
+    }
     /// Goes to the longest known state that `toks` starts with (leaving at least one token to run) and returns its
     /// length. K/V written past it is simply overwritten.
     pub fn resume(&mut self, toks: &[i32]) -> Result<usize> {
-        let fits = |t: &[i32]| !t.is_empty() && t.len() < toks.len() && toks.starts_with(t);
-        // the K/V of a snapshot is only there while the live tokens still start with the snapshot's
-        let best = (0..self.snaps.len())
-            .filter(|i| fits(&self.snaps[*i].tokens) && self.tokens.starts_with(&self.snaps[*i].tokens))
-            .max_by_key(|i| self.snaps[*i].tokens.len());
-        let live = fits(&self.tokens).then_some(self.tokens.len()).unwrap_or(0);
+        self.flight = None;
+        let best = self.known(self.slot, &self.tokens, toks);
+        let live = fits(&self.tokens, toks).then_some(self.tokens.len()).unwrap_or(0);
         match best {
             Some(i) if self.snaps[i].tokens.len() > live => {
                 self.clock += 1;
@@ -776,22 +945,14 @@ impl Engine {
 }
 
 impl Card {
-    fn new(l: Loaded, cfg: &Config, first: bool, ctx: usize, chunk: usize, tables: &Tables) -> Result<Self> {
+    fn new(l: Loaded, cfg: &Config, first: bool, ctx: usize, chunk: usize, parallel: usize, tables: &Tables) -> Result<Self> {
         let Loaded { gpu, layers, head, mtp, taps, dflash, shares } = l;
         let g = &gpu;
         let f = |per_token: usize| g.alloc(chunk * per_token * F);
-        let cache = |attn: bool| -> Result<Cache> {
-            Ok(if attn {
-                Cache::Attn { k: g.zeros(ctx * 1024)?, v: g.zeros(ctx * 1024)?, idx_raw: g.zeros(ctx * 256)?, idx_pool: g.zeros(ctx * 64)? }
-            } else {
-                let (conv, inp) = (8192 * STW * F, WINDOW * GC * F);
-                Cache::Gdn { s: g.zeros(32 * 128 * 128 * F)?, conv: [g.zeros(conv)?, g.zeros(conv)?], inp: [g.zeros(inp)?, g.zeros(inp)?] }
-            })
-        };
-        let caches = layers.iter().map(|l| cache(cfg.attn[l.index])).collect::<Result<Vec<_>>>()?;
+        let caches = layers.iter().map(|l| Cache::new(g, cfg.attn[l.index], ctx)).collect::<Result<Vec<_>>>()?;
         let mtp = match mtp {
             Some(w) => Some(MtpMem {
-                cache: cache(true)?,
+                cache: Cache::new(g, true, ctx)?,
                 host: (0..MTP_FEED).map(|_| Pinned::new(chunk * N)).collect::<Result<_>>()?,
                 fed: (0..MTP_FEED).map(|_| g.event()).collect::<Result<_>>()?,
                 next: 0,
@@ -853,7 +1014,7 @@ impl Card {
                 proj: f(10240)?,
                 gated: f(D)?,
                 gn: f(D)?,
-                hist: [g.zeros((8 + WINDOW) * D * F)?, g.zeros((8 + WINDOW) * D * F)?],
+                hist: new_hist(g)?,
             })
         } else {
             None
@@ -861,7 +1022,12 @@ impl Card {
         let inbox = if first {
             None
         } else {
-            Some(Inbox { buf: [f(D)?, f(D)?], feat: if taps.as_ref().is_some_and(|t| t.before) { Some([f(N)?, f(N)?]) } else { None }, taken: [g.event()?, g.event()?] })
+            let places = 0..parallel * INBOX;
+            Some(Inbox {
+                buf: places.clone().map(|_| f(D)).collect::<Result<_>>()?,
+                feat: if taps.as_ref().is_some_and(|t| t.before) { Some(places.clone().map(|_| f(N)).collect::<Result<_>>()?) } else { None },
+                taken: places.map(|_| g.event()).collect::<Result<_>>()?,
+            })
         };
         let head = match head {
             Some(h) => {
@@ -872,7 +1038,7 @@ impl Card {
             }
             None => None,
         };
-        let sent = [g.event()?, g.event()?];
+        let sent = (0..parallel * INBOX).map(|_| g.event()).collect::<Result<_>>()?;
         let taps = match taps {
             Some(w) => Some(TapMem { x: f(w.layers.len().max(1) * N)?, feat: f(N)?, own: f(N)?, w }),
             None => None,
@@ -886,6 +1052,16 @@ impl Card {
             None => None,
         };
         Ok(Card { gpu, layers, caches, sc, ple, inbox, sent, head, mtp, taps, dflash, shares, tap: RefCell::new(None) })
+    }
+    /// Memory for one more conversation.
+    fn part(&self, cfg: &Config, ctx: usize) -> Result<Part> {
+        let g = &self.gpu;
+        Ok(Part {
+            caches: self.layers.iter().map(|l| Cache::new(g, cfg.attn[l.index], ctx)).collect::<Result<_>>()?,
+            hist: self.ple.as_ref().map(|_| new_hist(g)).transpose()?,
+            mtp: self.mtp.as_ref().map(|_| Ok::<_, anyhow::Error>((Cache::new(g, true, ctx)?, g.zeros(D * F)?, 0))).transpose()?,
+            rings: self.dflash.as_ref().map(|_| dflash::Rings::new(g)).transpose()?,
+        })
     }
     /// The recurrent state the next call reads.
     fn live(&self, flip: usize) -> Vec<&Buf> {

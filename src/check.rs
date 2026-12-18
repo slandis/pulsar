@@ -464,8 +464,8 @@ pub fn dflash(e: &mut Engine, g: &Gguf, text: &[i32], start: usize) -> Result<()
     let mut hid = vec![0f32; N * BLOCK];
     let groups = d.logits.bytes / 4 / BLOCK;
     let mut logits = vec![0f32; groups * BLOCK];
-    gpu.get(&mut kr, d.k.ptr)?;
-    gpu.get(&mut vr, d.v.ptr)?;
+    gpu.get(&mut kr, d.rings.k.ptr)?;
+    gpu.get(&mut vr, d.rings.v.ptr)?;
     gpu.get(&mut hid, d.hid.ptr)?;
     gpu.get(&mut logits, d.logits.ptr)?;
     gpu.sync()?;

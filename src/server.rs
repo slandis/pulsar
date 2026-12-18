@@ -1,4 +1,4 @@
-//! The OpenAI-compatible HTTP server. One thread owns the engine and takes requests in turn.
+//! The OpenAI-compatible HTTP server. One thread owns the engine and works on several requests in turns.
 use crate::chat::{Parser, Piece, Template};
 use crate::engine::{Engine, WINDOW, Want};
 use crate::sample::{Params, Sampler};
@@ -13,6 +13,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -63,116 +64,236 @@ pub struct Stats {
 }
 /// `emit` gets the text as it appears; false stops. `stop`: texts that end the answer and are not part of it.
 pub fn generate(e: &mut Engine, tok: &Tokenizer, prompt: &[i32], max: usize, params: Params, stop: &[String], mut emit: impl FnMut(String) -> bool) -> Result<Stats> {
-    ensure!(!prompt.is_empty(), "the prompt is empty");
-    ensure!(prompt.len() < e.max_ctx, "the prompt has {} tokens; the context holds {}", prompt.len(), e.max_ctx);
-    let t0 = Instant::now();
-    let cached = e.resume(prompt)?;
-    let mut st = Stats { finish: "length", cached, generated: 0, read_s: 0.0, write_s: 0.0, tokens: vec![], tried: Default::default(), stood: Default::default(), runs: 0 };
-    let last = prompt.len() - 1;
-    if !e.read(&prompt[cached..last], |_| emit(String::new()))? {
-        st.finish = "stop";
-        return Ok(st);
+    let mut a = Answer::begin(e, prompt.to_vec(), max, params, stop.to_vec())?;
+    while a.take(e, tok, &mut emit)? {
+        a.run(e)?;
     }
-    let mut s = Sampler::new(params);
-    let want = if s.greedy() { Want::Best } else { Want::Logits };
-    // the next turn's prompt has this one's as its start, but may word the answer differently: keep the state here
-    if last > cached {
-        e.save()?;
-    }
-    e.step(prompt[last], want)?;
-    st.read_s = t0.elapsed().as_secs_f64();
-    let t0 = Instant::now();
-    let (mut detok, mut held) = (Detok::default(), String::new());
-    let max = max.min(e.max_ctx - prompt.len());
-    // what the engine ran last: a token and the drafts after it. `at`: the one whose successor is picked next
-    let (mut window, mut at, mut source) = (vec![prompt[last]], 0, 0);
-    while st.generated < max {
-        let t = if want == Want::Best { e.best(at) } else { s.pick(e.logits(at)) };
-        st.generated += 1;
-        st.tokens.push(t);
-        // A draft stands when it is the very token picked here, so answers are what they would be without drafts.
-        let stands = window.get(at + 1) == Some(&t);
-        if window.len() > at + 1 {
-            st.tried[source][at] += 1;
-            st.stood[source][at] += stands as usize;
-        }
-        let mut end = None;
-        if tok.eos.contains(&t) {
-            end = Some("stop");
-        } else {
-            held.push_str(&detok.push(tok.bytes(t)));
-            if let Some(i) = stop.iter().filter_map(|x| held.find(x.as_str())).min() {
-                held.truncate(i);
-                end = Some("stop");
-            } else {
-                // what could still grow into a stop text waits
-                let keep = stop.iter().map(|x| (1..x.len()).rev().find(|n| x.is_char_boundary(*n) && held.ends_with(&x[..*n])).unwrap_or(0)).max().unwrap_or(0);
-                let out: String = held.drain(..held.len() - keep).collect();
-                if !emit(out) {
-                    end = Some("stop");
-                }
-            }
-        }
-        if stands && end.is_none() && st.generated < max {
-            at += 1;
-            continue;
-        }
-        if window.len() > 1 {
-            e.keep(at + 1)?;
-        }
-        if let Some(f) = end {
-            st.finish = f;
-            if tok.eos.contains(&t) {
-                e.step(t, Want::Nothing)?; // the conversation goes on from after the end mark
-            }
-            break;
-        }
-        if st.generated < max {
-            (window, at) = (vec![t], 0);
-            let room = (max - st.generated - 1).min(e.max_ctx - e.len() - 1);
-            let g = e.guess(t, room)?;
-            source = g.by as usize;
-            window.extend(g.tokens);
-            if window.len() > 1 { e.window(&window, want)? } else { e.step(t, want)? }
-            st.runs += 1;
-        }
-    }
-    held.push_str(&detok.finish());
-    emit(held);
-    st.write_s = t0.elapsed().as_secs_f64();
-    e.save()?;
-    Ok(st)
+    Ok(a.st)
 }
 
-fn work(mut e: Engine, tok: Arc<Tokenizer>, jobs: mpsc::Receiver<Job>, waiting: Arc<AtomicUsize>, ending: Arc<AtomicBool>) {
-    for j in jobs {
-        let go = || !j.tx.is_closed() && !ending.load(Ordering::Relaxed);
-        if go() {
-            let r = generate(&mut e, &tok, &j.prompt, j.max_tokens, j.params, &j.stop, |s| {
-                go() && (s.is_empty() || j.tx.send(Msg::Text(s)).is_ok())
-            });
-            match r {
-                Ok(s) => {
-                    let (read, write) = (j.prompt.len() - s.cached, s.generated.saturating_sub(1));
-                    eprintln!(
-                        "prompt {} ({} cached), read {read} in {:.2} s ({:.0} tok/s), wrote {} in {:.2} s ({:.1} tok/s), {}, drafts {}/{}",
-                        j.prompt.len(), s.cached, s.read_s, read as f64 / s.read_s.max(1e-9), s.generated, s.write_s, write as f64 / s.write_s.max(1e-9), s.finish,
-                        s.stood.iter().flatten().sum::<usize>(), s.tried.iter().flatten().sum::<usize>()
-                    );
-                    let _ = j.tx.send(Msg::Done { finish: s.finish, prompt: j.prompt.len(), cached: s.cached, generated: s.generated });
-                }
-                Err(x) => {
-                    eprintln!("request failed: {x:#}");
-                    let _ = j.tx.send(Msg::Error(format!("{x:#}")));
-                    // the caches may be half written: the next request starts clean
-                    if let Err(x) = e.reset() {
-                        eprintln!("the cards do not answer any more, stopping: {x:#}");
-                        std::process::exit(1);
+/// A request being worked on. Its conversation must be the selected one in every call.
+struct Answer {
+    prompt: Vec<i32>,
+    /// how much of it the engine has been given
+    read: usize,
+    chunk: usize,
+    max: usize,
+    stop: Vec<String>,
+    sampler: Sampler,
+    want: Want,
+    detok: Detok,
+    /// text that could still grow into a stop text
+    held: String,
+    /// what the engine runs, once the prompt is read: a token and the drafts after it, which came from `source`
+    window: Vec<i32>,
+    source: usize,
+    since: Instant,
+    st: Stats,
+}
+
+impl Answer {
+    fn begin(e: &mut Engine, prompt: Vec<i32>, max: usize, params: Params, stop: Vec<String>) -> Result<Self> {
+        ensure!(!prompt.is_empty(), "the prompt is empty");
+        ensure!(prompt.len() < e.max_ctx, "the prompt has {} tokens; the context holds {}", prompt.len(), e.max_ctx);
+        let since = Instant::now();
+        let cached = e.resume(&prompt)?;
+        let rest = prompt.len() - 1 - cached;
+        e.expect(rest);
+        let sampler = Sampler::new(params);
+        Ok(Answer {
+            read: cached,
+            chunk: e.chunk_for(rest),
+            max: max.min(e.max_ctx - prompt.len()),
+            stop,
+            want: if sampler.greedy() { Want::Best } else { Want::Logits },
+            sampler,
+            detok: Detok::default(),
+            held: String::new(),
+            window: vec![],
+            source: 0,
+            since,
+            st: Stats { finish: "length", cached, generated: 0, read_s: 0.0, write_s: 0.0, tokens: vec![], tried: Default::default(), stood: Default::default(), runs: 0 },
+            prompt,
+        })
+    }
+    /// Waits for the pass under way, if any, and takes its result. False when the answer is complete; else `run` comes next.
+    fn take(&mut self, e: &mut Engine, tok: &Tokenizer, emit: &mut dyn FnMut(String) -> bool) -> Result<bool> {
+        e.land()?;
+        let last = self.prompt.len() - 1;
+        if self.read < last {
+            if !emit(String::new()) {
+                self.st.finish = "stop";
+                return Ok(false);
+            }
+            if last - self.read >= 4 {
+                return Ok(true);
+            }
+            e.read_part(&self.prompt[self.read..last])?;
+            self.read = last;
+        }
+        if self.window.is_empty() {
+            // the next turn's prompt has this one's as its start, but may word the answer differently: keep the state here
+            if last > self.st.cached {
+                e.save()?;
+            }
+            self.window = vec![self.prompt[last]];
+            return Ok(true);
+        }
+        if self.st.generated == 0 {
+            self.st.read_s = self.since.elapsed().as_secs_f64();
+            self.since = Instant::now();
+        }
+        let st = &mut self.st;
+        // `at`: the token of the window whose successor is picked next
+        let (mut at, mut next) = (0, None);
+        while st.generated < self.max {
+            let t = if self.want == Want::Best { e.best(at) } else { self.sampler.pick(e.logits(at)) };
+            st.generated += 1;
+            st.tokens.push(t);
+            // A draft stands when it is the very token picked here, so answers are what they would be without drafts.
+            let stands = self.window.get(at + 1) == Some(&t);
+            if self.window.len() > at + 1 {
+                st.tried[self.source][at] += 1;
+                st.stood[self.source][at] += stands as usize;
+            }
+            let mut end = None;
+            if tok.eos.contains(&t) {
+                end = Some("stop");
+            } else {
+                self.held.push_str(&self.detok.push(tok.bytes(t)));
+                if let Some(i) = self.stop.iter().filter_map(|x| self.held.find(x.as_str())).min() {
+                    self.held.truncate(i);
+                    end = Some("stop");
+                } else {
+                    // what could still grow into a stop text waits
+                    let keep = self.stop.iter().map(|x| (1..x.len()).rev().find(|n| x.is_char_boundary(*n) && self.held.ends_with(&x[..*n])).unwrap_or(0)).max().unwrap_or(0);
+                    let out: String = self.held.drain(..self.held.len() - keep).collect();
+                    if !emit(out) {
+                        end = Some("stop");
                     }
                 }
             }
+            if stands && end.is_none() && st.generated < self.max {
+                at += 1;
+                continue;
+            }
+            if self.window.len() > 1 {
+                e.keep(at + 1)?;
+            }
+            if let Some(f) = end {
+                st.finish = f;
+                if tok.eos.contains(&t) {
+                    e.step(t, Want::Nothing)?; // the conversation goes on from after the end mark
+                }
+            } else if st.generated < self.max {
+                next = Some(t);
+            }
+            break;
         }
+        if let Some(t) = next {
+            let room = (self.max - st.generated - 1).min(e.max_ctx - e.len() - 1);
+            let g = e.guess(t, room)?;
+            st.runs += 1;
+            self.source = g.by as usize;
+            self.window = vec![t];
+            self.window.extend(g.tokens);
+            return Ok(true);
+        }
+        self.held.push_str(&self.detok.finish());
+        emit(std::mem::take(&mut self.held));
+        self.st.write_s = self.since.elapsed().as_secs_f64();
+        e.save()?;
+        Ok(false)
+    }
+    /// Starts the next pass: waits for it when there is no other request to turn to.
+    fn run(&mut self, e: &mut Engine) -> Result<()> {
+        if self.window.is_empty() {
+            let part = &self.prompt[self.read..(self.prompt.len() - 1).min(self.read + self.chunk)];
+            self.read += part.len();
+            return if e.alone { e.read_part(part) } else { e.launch(part, Want::Nothing) };
+        }
+        match &self.window[..] {
+            w if !e.alone => e.launch(w, self.want),
+            [t] => e.step(*t, self.want),
+            w => e.window(w, self.want),
+        }
+    }
+}
+
+/// The requests' passes follow each other through the cards, so that these work on different conversations at the same time.
+/// A turn: take the result of the oldest pass, give the last card its part of the next one, start a new pass.
+fn work(mut e: Engine, tok: Arc<Tokenizer>, jobs: mpsc::Receiver<Job>, waiting: Arc<AtomicUsize>, ending: Arc<AtomicBool>) {
+    struct Active {
+        slot: usize,
+        answer: Answer,
+        tx: UnboundedSender<Msg>,
+    }
+    let go = |tx: &UnboundedSender<Msg>| !tx.is_closed() && !ending.load(Ordering::Relaxed);
+    let failed = |e: &mut Engine, tx: &UnboundedSender<Msg>, x: anyhow::Error| {
+        eprintln!("request failed: {x:#}");
+        let _ = tx.send(Msg::Error(format!("{x:#}")));
         waiting.fetch_sub(1, Ordering::Relaxed);
+        // the conversation's caches may be half written: the next one there starts clean
+        if let Err(x) = e.reset() {
+            eprintln!("the cards do not answer any more, stopping: {x:#}");
+            std::process::exit(1);
+        }
+    };
+    let mut active: VecDeque<Active> = VecDeque::new();
+    let mut free: Vec<usize> = (0..e.parallel()).collect();
+    loop {
+        while !free.is_empty() {
+            let j = if active.is_empty() { jobs.recv().ok() } else { jobs.try_recv().ok() };
+            let Some(j) = j else { break };
+            if !go(&j.tx) {
+                waiting.fetch_sub(1, Ordering::Relaxed);
+                continue;
+            }
+            let slot = e.slot_for(&j.prompt, &free).unwrap();
+            e.select(slot);
+            match Answer::begin(&mut e, j.prompt, j.max_tokens, j.params, j.stop) {
+                Ok(answer) => {
+                    free.retain(|s| *s != slot);
+                    active.push_back(Active { slot, answer, tx: j.tx });
+                }
+                Err(x) => failed(&mut e, &j.tx, x),
+            }
+        }
+        // none left and none to come: the server is gone
+        let Some(mut a) = active.pop_front() else { return };
+        e.alone = active.is_empty();
+        e.select(a.slot);
+        let r = a.answer.take(&mut e, &tok, &mut |s| go(&a.tx) && (s.is_empty() || a.tx.send(Msg::Text(s)).is_ok()));
+        // the last card need not wait until the new pass is started
+        if let Some(n) = active.front() {
+            e.select(n.slot);
+            let ahead = e.approach();
+            if let Err(x) = ahead {
+                let n = active.pop_front().unwrap();
+                failed(&mut e, &n.tx, x);
+                free.push(n.slot);
+            }
+            e.select(a.slot);
+        }
+        match r.and_then(|more| if more { a.answer.run(&mut e).map(|_| true) } else { Ok(false) }) {
+            Ok(true) => {
+                active.push_back(a);
+                continue;
+            }
+            Ok(false) => {
+                let (s, prompt) = (&a.answer.st, a.answer.prompt.len());
+                let (read, write) = (prompt - s.cached, s.generated.saturating_sub(1));
+                eprintln!(
+                    "prompt {prompt} ({} cached), read {read} in {:.2} s ({:.0} tok/s), wrote {} in {:.2} s ({:.1} tok/s), {}, drafts {}/{}, {} other request(s)",
+                    s.cached, s.read_s, read as f64 / s.read_s.max(1e-9), s.generated, s.write_s, write as f64 / s.write_s.max(1e-9), s.finish,
+                    s.stood.iter().flatten().sum::<usize>(), s.tried.iter().flatten().sum::<usize>(), active.len()
+                );
+                let _ = a.tx.send(Msg::Done { finish: s.finish, prompt, cached: s.cached, generated: s.generated });
+                waiting.fetch_sub(1, Ordering::Relaxed);
+            }
+            Err(x) => failed(&mut e, &a.tx, x),
+        }
+        free.push(a.slot);
     }
 }
 

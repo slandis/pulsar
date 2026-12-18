@@ -64,9 +64,9 @@ struct ModelArgs {
     #[arg(long, default_value_t = 0.8)]
     dflash_from: f32,
     /// With 3 or more cards: work on the experts of a window on all cards at once when it has at least this many tokens.
-    /// 0: never, which saves memory
-    #[arg(long, default_value_t = 2)]
-    split_from: usize,
+    /// 0: never, which saves memory. Default: 2, or 0 with --parallel above 1, where it only helps while one request is alone
+    #[arg(long)]
+    split_from: Option<usize>,
 }
 
 #[derive(Subcommand)]
@@ -75,6 +75,10 @@ enum Cmd {
     Serve {
         #[command(flatten)]
         m: ModelArgs,
+        /// Requests worked on at once; more wait in a queue. Each has its own context, so a higher number makes the
+        /// default --ctx smaller
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=16))]
+        parallel: u8,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(short, long, default_value_t = 8080)]
@@ -210,10 +214,10 @@ fn open_gpus(m: &ModelArgs) -> Result<Vec<hip::Gpu>> {
     (0..n).map(hip::Gpu::open).collect()
 }
 
-fn load(m: &ModelArgs) -> Result<(gguf::Gguf, engine::Engine)> {
+fn load(m: &ModelArgs, parallel: usize) -> Result<(gguf::Gguf, engine::Engine)> {
     let gpus = open_gpus(m)?;
     let g = gguf::Gguf::open(&m.model)?;
-    let opt = engine::Options { max_ctx: m.ctx, chunk: m.chunk, engram_in_ram: !m.engram_mmap, snapshots: m.snapshots, drafts: m.drafts as usize, draft_min: m.draft_min, draft_gain: m.draft_gain, lookup: m.lookup as usize, block_from: m.dflash_from, split_from: m.split_from };
+    let opt = engine::Options { max_ctx: m.ctx, chunk: m.chunk, engram_in_ram: !m.engram_mmap, snapshots: m.snapshots, parallel, drafts: m.drafts as usize, draft_min: m.draft_min, draft_gain: m.draft_gain, lookup: m.lookup as usize, block_from: m.dflash_from, split_from: m.split_from.unwrap_or(if parallel > 1 { 0 } else { 2 }) };
     ensure!(m.dflash.is_none() || m.drafts > 0, "--dflash works together with the model's draft layer: --drafts must not be 0");
     let df = m.dflash.as_deref().map(gguf::Gguf::open).transpose()?;
     let t0 = std::time::Instant::now();
@@ -230,8 +234,8 @@ fn defaults(g: &gguf::Gguf) -> sample::Params {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Serve { m, host, port, api_key } => {
-            let (g, e) = load(&m)?;
+        Cmd::Serve { m, parallel, host, port, api_key } => {
+            let (g, e) = load(&m, parallel as usize)?;
             let (tok, template) = (tokenizer::Tokenizer::new(&g)?, chat::Template::new(g.str("tokenizer.chat_template")?)?);
             let key = api_key.or_else(|| std::env::var("VEGA_API_KEY").ok());
             let name = g.str("general.name").unwrap_or("model").to_string();
@@ -240,7 +244,7 @@ fn main() -> Result<()> {
             server::serve(e, tok, template, server::Setup { addr: format!("{host}:{port}"), name, key, defaults })
         }
         Cmd::Run { m, prompt, raw, n, temperature, effort, seed } => {
-            let (g, mut e) = load(&m)?;
+            let (g, mut e) = load(&m, 1)?;
             let tok = tokenizer::Tokenizer::new(&g)?;
             let text = if raw {
                 prompt
@@ -275,7 +279,7 @@ fn main() -> Result<()> {
             if r.is_empty() {
                 r.push((m.draft_min, m.draft_gain, m.lookup as usize, m.dflash_from));
             }
-            let (g, mut e) = load(&m)?;
+            let (g, mut e) = load(&m, 1)?;
             let t = chat::Template::new(g.str("tokenizer.chat_template")?)?;
             let p = sample::Params { temperature, ..defaults(&g) };
             check::drafts(&mut e, &tokenizer::Tokenizer::new(&g)?, &t, &p, n, &r)
@@ -285,7 +289,7 @@ fn main() -> Result<()> {
                 Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?)?,
                 None => vec![],
             };
-            let (g, mut e) = load(&m)?;
+            let (g, mut e) = load(&m, 1)?;
             check::draft_log(&mut e, &tokenizer::Tokenizer::new(&g)?, &chat::Template::new(g.str("tokenizer.chat_template")?)?, n, &extra)
         }
         Cmd::Tokenize { model, chat } => {
@@ -310,7 +314,7 @@ fn main() -> Result<()> {
             check::speed(gpu)
         }
         Cmd::Compare { m, reference, lengths, paths_only } => {
-            let (g, mut e) = load(&m)?;
+            let (g, mut e) = load(&m, 1)?;
             if let Some(d) = &m.dflash {
                 let (d, text) = (gguf::Gguf::open(d)?, tokenizer::Tokenizer::new(&g)?.encode(&check::DOC.repeat(9)));
                 for start in [1, 300, 2600, 9000] {
@@ -333,10 +337,10 @@ fn main() -> Result<()> {
             check::windows(&mut e, &doc, 100, doc.len() - 100)
         }
         Cmd::Score { m, file, before, n } => {
-            let (g, mut e) = load(&m)?;
+            let (g, mut e) = load(&m, 1)?;
             let text = tokenizer::Tokenizer::new(&g)?.encode(&std::fs::read_to_string(&file)?);
             check::score(&mut e, &text, before, n)
         }
-        Cmd::Bench { m, prompts, gen_tokens } => check::bench(&mut load(&m)?.1, &prompts, gen_tokens),
+        Cmd::Bench { m, prompts, gen_tokens } => check::bench(&mut load(&m, 1)?.1, &prompts, gen_tokens),
     }
 }

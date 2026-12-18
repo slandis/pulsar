@@ -19,7 +19,7 @@ Needs Rust, `hipcc` and the HIP runtime. rocBLAS is not used.
 
 `--gpus all` ignores `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES`; without `--gpus` they apply. Other options:
 `--ctx`, `--chunk`, `--snapshots`, `--drafts 0` (no drafting), `--lookup 0` (no copying), `--engram-mmap` (leave the table in its file, in the page cache); for `serve` also
-`--host`, `--port`, `--api-key`. `VEGA_PROFILE=1` with `bench` prints the time of every kernel.
+`--host`, `--port`, `--api-key`, `--parallel N` (requests worked on at once, 1 by default). `VEGA_PROFILE=1` with `bench` prints the time of every kernel.
 
 The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/completions`, `/v1/models` and `/health`.
 
@@ -33,6 +33,12 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
   copies and events take 45 between two cards. Single tokens are not split: a third of the experts takes over half the
   time. `--split-from 0` turns this off and saves the memory; it is off by itself where the experts do not fit (2 cards).
   If a card does not answer, the request fails after about 20 s and the next one starts clean.
+- With `--parallel` above 1, each request has its own caches and their passes follow each other through the cards, so that the
+  cards work on different requests at the same time; a pass still holds one request's tokens only. Answers are the same as
+  alone. Memory for every request is set aside at the start, which can shorten the default context. The experts are not
+  split then unless `--split-from` is given: that would take most of the context and only helps while one request is
+  alone. With DFlash 2 the last card gets two layers fewer, to make up for the drafter's time. A follow-up goes on from its
+  saved state, but a beginning shared by different requests, such as a system prompt, is read for each conversation.
 - Weights keep the GGUF's exact values, rearranged so that each lane of a wave owns a row (`src/pack.rs`, `kernels/common.h`).
 - The host picks 16 engram rows a token by hash and sends them to the first card.
 - Drafting: the model's own draft layer (MTP, on the last card) guesses up to 3 tokens ahead, and the model checks them in
@@ -92,6 +98,22 @@ A single token takes about 16.4 ms, a window of 4 about 25.6 ms, one of 8 about 
 differ only in how the prompt's beginning was read. Over 1052 tokens the best token differed 9 times with windows and 2
 times in the yardstick, always at near-ties (at most 0.08 logits). With the experts split: 3 times, at most 0.02.
 
+Several requests at once (`serve --dflash`, three cards at 170 W, clients sending nine mixed prompts with answers of up to 200
+tokens; the total includes reading the prompts):
+
+| | total tokens/s | each while writing | first text after |
+|---|---|---|---|
+| default, 1 client | 93 | 103 | 0.26 s |
+| default, 3 clients | 94 | 103 | 3.8 s |
+| `--parallel 6`, 1 client | 87 | 96 | 0.27 s |
+| `--parallel 6`, 2 clients | 125 | 86 | 0.38 s |
+| `--parallel 6`, 3 clients | 160 | 71 | 0.42 s |
+| `--parallel 6`, 4 clients | 172 | 61 | 0.51 s |
+| `--parallel 6`, 6 clients | 173 | 38 | 0.67 s |
+
+A long prompt slows the others down while it is read: three writers fell from 78 to 20 tokens/s each, with pauses of up to
+0.55 s, and the prompt took 11.5 s instead of 8.3.
+
 Reading, tokens/s (`vega-moe bench`), three cards:
 
 | prompt tokens | 256 | 512 | 1024 | 2048 | 4096 | 16384 | 32768 |
@@ -110,7 +132,7 @@ Loading takes about 14 s with them split, 8 s without.
 ## Limits
 
 - Only the geometry of Qwen4-35B-A3B; other models are refused at load. At least two 16 GB cards.
-- One request at a time; others wait in a queue.
+- One request at a time unless `--parallel` says otherwise; more wait in a queue.
 - Text only: the vision file (mmproj) is not used.
 
 The math follows `ref/mi-scream` (kernels) and llama.cpp's qwen4exp graph; the code is new.
