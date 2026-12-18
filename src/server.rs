@@ -1,0 +1,492 @@
+//! The OpenAI-compatible HTTP server. One thread owns the engine and takes requests in turn.
+use crate::chat::{Parser, Piece, Template};
+use crate::engine::{Engine, WINDOW, Want};
+use crate::sample::{Params, Sampler};
+use crate::tokenizer::{Detok, Tokenizer};
+use anyhow::{Result, ensure};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::Next;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Instant, UNIX_EPOCH};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
+
+/// What the engine thread sends back for a request.
+enum Msg {
+    Text(String),
+    Done { finish: &'static str, prompt: usize, cached: usize, generated: usize },
+    Error(String),
+}
+
+struct Job {
+    prompt: Vec<i32>,
+    max_tokens: usize,
+    params: Params,
+    stop: Vec<String>,
+    tx: UnboundedSender<Msg>,
+}
+
+pub struct App {
+    jobs: mpsc::Sender<Job>,
+    tok: Arc<Tokenizer>,
+    template: Template,
+    name: String,
+    defaults: Params,
+    max_ctx: usize,
+    key: Option<String>,
+    waiting: Arc<AtomicUsize>,
+    ids: AtomicU64,
+}
+
+/// Reads the prompt and writes the answer; used by the server and by `vega-moe run`.
+pub struct Stats {
+    pub finish: &'static str,
+    pub cached: usize,
+    pub generated: usize,
+    pub read_s: f64,
+    pub write_s: f64,
+    /// the answer's tokens, its end mark included
+    pub tokens: Vec<i32>,
+    /// drafts that were tried, and those that stood, by their place in the window: the draft layer's, then copied ones
+    pub tried: [[usize; WINDOW - 1]; 2],
+    pub stood: [[usize; WINDOW - 1]; 2],
+    pub runs: usize,
+}
+/// `emit` gets the text as it appears; false stops. `stop`: texts that end the answer and are not part of it.
+pub fn generate(e: &mut Engine, tok: &Tokenizer, prompt: &[i32], max: usize, params: Params, stop: &[String], mut emit: impl FnMut(String) -> bool) -> Result<Stats> {
+    ensure!(!prompt.is_empty(), "the prompt is empty");
+    ensure!(prompt.len() < e.max_ctx, "the prompt has {} tokens; the context holds {}", prompt.len(), e.max_ctx);
+    let t0 = Instant::now();
+    let cached = e.resume(prompt)?;
+    let mut st = Stats { finish: "length", cached, generated: 0, read_s: 0.0, write_s: 0.0, tokens: vec![], tried: Default::default(), stood: Default::default(), runs: 0 };
+    let last = prompt.len() - 1;
+    if !e.read(&prompt[cached..last], |_| emit(String::new()))? {
+        st.finish = "stop";
+        return Ok(st);
+    }
+    let mut s = Sampler::new(params);
+    let want = if s.greedy() { Want::Best } else { Want::Logits };
+    // the next turn's prompt has this one's as its start, but may word the answer differently: keep the state here
+    if last > cached {
+        e.save()?;
+    }
+    e.step(prompt[last], want)?;
+    st.read_s = t0.elapsed().as_secs_f64();
+    let t0 = Instant::now();
+    let (mut detok, mut held) = (Detok::default(), String::new());
+    let max = max.min(e.max_ctx - prompt.len());
+    // what the engine ran last: a token and the drafts after it. `at`: the one whose successor is picked next
+    let (mut window, mut at, mut source) = (vec![prompt[last]], 0, 0);
+    while st.generated < max {
+        let t = if want == Want::Best { e.best(at) } else { s.pick(e.logits(at)) };
+        st.generated += 1;
+        st.tokens.push(t);
+        // A draft stands when it is the very token picked here, so answers are what they would be without drafts.
+        let stands = window.get(at + 1) == Some(&t);
+        if window.len() > at + 1 {
+            st.tried[source][at] += 1;
+            st.stood[source][at] += stands as usize;
+        }
+        let mut end = None;
+        if tok.eos.contains(&t) {
+            end = Some("stop");
+        } else {
+            held.push_str(&detok.push(tok.bytes(t)));
+            if let Some(i) = stop.iter().filter_map(|x| held.find(x.as_str())).min() {
+                held.truncate(i);
+                end = Some("stop");
+            } else {
+                // what could still grow into a stop text waits
+                let keep = stop.iter().map(|x| (1..x.len()).rev().find(|n| x.is_char_boundary(*n) && held.ends_with(&x[..*n])).unwrap_or(0)).max().unwrap_or(0);
+                let out: String = held.drain(..held.len() - keep).collect();
+                if !emit(out) {
+                    end = Some("stop");
+                }
+            }
+        }
+        if stands && end.is_none() && st.generated < max {
+            at += 1;
+            continue;
+        }
+        if window.len() > 1 {
+            e.keep(at + 1)?;
+        }
+        if let Some(f) = end {
+            st.finish = f;
+            if tok.eos.contains(&t) {
+                e.step(t, Want::Nothing)?; // the conversation goes on from after the end mark
+            }
+            break;
+        }
+        if st.generated < max {
+            (window, at) = (vec![t], 0);
+            let room = (max - st.generated - 1).min(e.max_ctx - e.len() - 1);
+            let found = e.look_up(t, e.lookup.min(room)).to_vec();
+            let g = e.draft(t, e.drafts.min(room), e.draft_min, e.draft_gain, &found)?;
+            source = g.copied as usize;
+            window.extend(g.tokens);
+            if window.len() > 1 { e.window(&window, want)? } else { e.step(t, want)? }
+            st.runs += 1;
+        }
+    }
+    held.push_str(&detok.finish());
+    emit(held);
+    st.write_s = t0.elapsed().as_secs_f64();
+    e.save()?;
+    Ok(st)
+}
+
+fn work(mut e: Engine, tok: Arc<Tokenizer>, jobs: mpsc::Receiver<Job>, waiting: Arc<AtomicUsize>, ending: Arc<AtomicBool>) {
+    for j in jobs {
+        let go = || !j.tx.is_closed() && !ending.load(Ordering::Relaxed);
+        if go() {
+            let r = generate(&mut e, &tok, &j.prompt, j.max_tokens, j.params, &j.stop, |s| {
+                go() && (s.is_empty() || j.tx.send(Msg::Text(s)).is_ok())
+            });
+            match r {
+                Ok(s) => {
+                    let (read, write) = (j.prompt.len() - s.cached, s.generated.saturating_sub(1));
+                    eprintln!(
+                        "prompt {} ({} cached), read {read} in {:.2} s ({:.0} tok/s), wrote {} in {:.2} s ({:.1} tok/s), {}, drafts {}/{}",
+                        j.prompt.len(), s.cached, s.read_s, read as f64 / s.read_s.max(1e-9), s.generated, s.write_s, write as f64 / s.write_s.max(1e-9), s.finish,
+                        s.stood.iter().flatten().sum::<usize>(), s.tried.iter().flatten().sum::<usize>()
+                    );
+                    let _ = j.tx.send(Msg::Done { finish: s.finish, prompt: j.prompt.len(), cached: s.cached, generated: s.generated });
+                }
+                Err(x) => {
+                    eprintln!("request failed: {x:#}");
+                    let _ = j.tx.send(Msg::Error(format!("{x:#}")));
+                    // the caches may be half written: the next request starts clean
+                    if let Err(x) = e.reset() {
+                        eprintln!("the cards do not answer any more, stopping: {x:#}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        waiting.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct Fail(StatusCode, String);
+impl IntoResponse for Fail {
+    fn into_response(self) -> Response {
+        let kind = if self.0.is_client_error() { "invalid_request_error" } else { "server_error" };
+        (self.0, Json(json!({"error": {"message": self.1, "type": kind, "code": self.0.as_u16()}}))).into_response()
+    }
+}
+fn bad(e: impl std::fmt::Display) -> Fail {
+    Fail(StatusCode::BAD_REQUEST, e.to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Deserialize)]
+struct Body {
+    messages: Option<Vec<Value>>,
+    prompt: Option<Value>,
+    #[serde(default)]
+    stream: bool,
+    stream_options: Option<Value>,
+    max_tokens: Option<usize>,
+    max_completion_tokens: Option<usize>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<i64>,
+    min_p: Option<f32>,
+    seed: Option<i64>,
+    stop: Option<OneOrMany>,
+    n: Option<usize>,
+    tools: Option<Value>,
+    tool_choice: Option<Value>,
+    reasoning_effort: Option<String>,
+    chat_template_kwargs: Option<Value>,
+}
+
+impl App {
+    fn params(&self, b: &Body) -> Result<Params, Fail> {
+        let d = &self.defaults;
+        let p = Params {
+            temperature: b.temperature.unwrap_or(d.temperature),
+            top_k: b.top_k.map_or(d.top_k, |k| k.max(0) as usize),
+            top_p: b.top_p.unwrap_or(d.top_p),
+            min_p: b.min_p.unwrap_or(d.min_p),
+            seed: b.seed.map(|s| s as u64),
+        };
+        if !(p.temperature >= 0.0 && p.temperature.is_finite()) || !(0.0..=1.0).contains(&p.top_p) || !(0.0..=1.0).contains(&p.min_p) {
+            return Err(bad("temperature must be 0 or more, top_p and min_p from 0 to 1"));
+        }
+        if b.n.is_some_and(|n| n != 1) {
+            return Err(bad("n must be 1"));
+        }
+        Ok(p)
+    }
+    fn submit(&self, b: &Body, prompt: Vec<i32>) -> Result<UnboundedReceiver<Msg>, Fail> {
+        let params = self.params(b)?;
+        if prompt.is_empty() {
+            return Err(bad("the prompt is empty"));
+        }
+        if prompt.len() >= self.max_ctx {
+            return Err(bad(format!("the prompt has {} tokens; the context holds {}", prompt.len(), self.max_ctx)));
+        }
+        let stop = match &b.stop {
+            None => vec![],
+            Some(OneOrMany::One(s)) => vec![s.clone()],
+            Some(OneOrMany::Many(v)) => v.clone(),
+        };
+        let stop = stop.into_iter().filter(|s| !s.is_empty()).collect();
+        let (tx, rx) = unbounded_channel();
+        let max_tokens = b.max_completion_tokens.or(b.max_tokens).unwrap_or(usize::MAX);
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        self.jobs
+            .send(Job { prompt, max_tokens, params, stop, tx })
+            .map_err(|_| Fail(StatusCode::INTERNAL_SERVER_ERROR, "the engine has stopped".into()))?;
+        Ok(rx)
+    }
+    fn id(&self, kind: &str) -> String {
+        format!("{kind}-{:x}-{}", now(), self.ids.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+fn now() -> u64 {
+    UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs())
+}
+
+fn usage(prompt: usize, cached: usize, generated: usize) -> Value {
+    json!({"prompt_tokens": prompt, "completion_tokens": generated, "total_tokens": prompt + generated, "prompt_tokens_details": {"cached_tokens": cached}})
+}
+
+fn sse(rx: UnboundedReceiver<Value>) -> Response {
+    let s = UnboundedReceiverStream::new(rx).map(|v| Ok::<_, Infallible>(Event::default().data(if v.is_null() { "[DONE]".into() } else { v.to_string() })));
+    Sse::new(s).keep_alive(KeepAlive::default()).into_response()
+}
+
+async fn chat(State(app): State<Arc<App>>, Json(b): Json<Body>) -> Result<Response, Fail> {
+    let messages = b.messages.as_ref().filter(|m| !m.is_empty()).ok_or_else(|| bad("messages is missing or empty"))?;
+    if messages.iter().any(has_media) {
+        return Err(bad("this server takes text only: images, video and audio are not supported"));
+    }
+    let tools = if b.tool_choice.as_ref().is_some_and(|c| c == "none") { None } else { b.tools.as_ref() };
+    let kw = |k: &str| b.chat_template_kwargs.as_ref().and_then(|o| o.get(k));
+    let mut effort = b.reasoning_effort.clone().or_else(|| kw("reasoning_effort")?.as_str().map(Into::into));
+    if kw("enable_thinking") == Some(&json!(false)) {
+        effort = Some("off".into());
+    }
+    let text = app.template.render(&app.tok, messages, tools, effort.as_deref()).map_err(bad)?;
+    let mut parser = Parser::new(text.trim_end().ends_with("<think>"), tools.cloned());
+    let mut rx = app.submit(&b, app.tok.encode(&text))?;
+    let (id, created, model) = (app.id("chatcmpl"), now(), app.name.clone());
+    let call = |i: usize, name: String, arguments: String| json!({"index": i, "id": format!("call_{id}_{i}"), "type": "function", "function": {"name": name, "arguments": arguments}});
+
+    if !b.stream {
+        let (mut content, mut reasoning, mut calls) = (String::new(), String::new(), vec![]);
+        let mut take = |ps: Vec<Piece>| {
+            for p in ps {
+                match p {
+                    Piece::Content(s) => content.push_str(&s),
+                    Piece::Reasoning(s) => reasoning.push_str(&s),
+                    Piece::Call { name, arguments } => calls.push(call(calls.len(), name, arguments)),
+                }
+            }
+        };
+        while let Some(m) = rx.recv().await {
+            match m {
+                Msg::Text(s) => take(parser.push(&s)),
+                Msg::Error(e) => return Err(Fail(StatusCode::INTERNAL_SERVER_ERROR, e)),
+                Msg::Done { finish, prompt, cached, generated } => {
+                    take(parser.finish());
+                    let mut msg = json!({"role": "assistant", "content": content});
+                    if !reasoning.is_empty() {
+                        msg["reasoning_content"] = json!(reasoning.trim_end());
+                    }
+                    let finish = if calls.is_empty() { finish } else { "tool_calls" };
+                    if !calls.is_empty() {
+                        msg["tool_calls"] = json!(calls);
+                    }
+                    return Ok(Json(json!({
+                        "id": id, "object": "chat.completion", "created": created, "model": model,
+                        "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+                        "usage": usage(prompt, cached, generated),
+                    }))
+                    .into_response());
+                }
+            }
+        }
+        return Err(Fail(StatusCode::INTERNAL_SERVER_ERROR, "the engine dropped the request".into()));
+    }
+
+    let with_usage = b.stream_options.as_ref().is_some_and(|o| o["include_usage"] == true);
+    let (tx, out) = unbounded_channel();
+    tokio::spawn(async move {
+        let chunk = |delta: Value, finish: Value| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+        let mut n = 0;
+        let mut send = |ps: Vec<Piece>| {
+            ps.into_iter().all(|p| {
+                let d = match p {
+                    Piece::Content(s) => json!({"content": s}),
+                    Piece::Reasoning(s) => json!({"reasoning_content": s}),
+                    Piece::Call { name, arguments } => {
+                        n += 1;
+                        json!({"tool_calls": [{"index": n - 1, "id": format!("call_{id}_{}", n - 1), "type": "function", "function": {"name": name, "arguments": arguments}}]})
+                    }
+                };
+                tx.send(chunk(d, Value::Null)).is_ok()
+            })
+        };
+        let _ = tx.send(chunk(json!({"role": "assistant", "content": ""}), Value::Null));
+        loop {
+            // a client that leaves closes `tx`; dropping `rx` then stops the engine
+            let m = tokio::select! { m = rx.recv() => m, _ = tx.closed() => return };
+            match m {
+                Some(Msg::Text(s)) => {
+                    if !send(parser.push(&s)) {
+                        return;
+                    }
+                }
+                Some(Msg::Done { finish, prompt, cached, generated }) => {
+                    send(parser.finish());
+                    let _ = tx.send(chunk(json!({}), json!(if n > 0 { "tool_calls" } else { finish })));
+                    if with_usage {
+                        let _ = tx.send(json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": usage(prompt, cached, generated)}));
+                    }
+                    let _ = tx.send(Value::Null);
+                    return;
+                }
+                Some(Msg::Error(e)) => {
+                    let _ = tx.send(json!({"error": {"message": e, "type": "server_error"}}));
+                    return;
+                }
+                None => return,
+            }
+        }
+    });
+    Ok(sse(out))
+}
+
+fn has_media(m: &Value) -> bool {
+    m["content"].as_array().is_some_and(|a| a.iter().any(|p| p.is_object() && p["type"] != "text"))
+}
+
+/// Raw text completion. The prompt is text (special tokens in it count) or a list of token ids.
+async fn complete(State(app): State<Arc<App>>, Json(b): Json<Body>) -> Result<Response, Fail> {
+    let prompt = match &b.prompt {
+        Some(Value::String(s)) => app.tok.encode(s),
+        Some(v) => serde_json::from_value::<Vec<i32>>(v.clone()).map_err(|_| bad("prompt must be one text or one list of token ids"))?,
+        None => return Err(bad("prompt is missing")),
+    };
+    let mut rx = app.submit(&b, prompt)?;
+    let (id, created, model) = (app.id("cmpl"), now(), app.name.clone());
+    let body = move |text: &str, finish: Value| json!({"id": id, "object": "text_completion", "created": created, "model": model, "choices": [{"index": 0, "text": text, "logprobs": null, "finish_reason": finish}]});
+    if !b.stream {
+        let mut text = String::new();
+        while let Some(m) = rx.recv().await {
+            match m {
+                Msg::Text(s) => text.push_str(&s),
+                Msg::Error(e) => return Err(Fail(StatusCode::INTERNAL_SERVER_ERROR, e)),
+                Msg::Done { finish, prompt, cached, generated } => {
+                    let mut r = body(&text, json!(finish));
+                    r["usage"] = usage(prompt, cached, generated);
+                    return Ok(Json(r).into_response());
+                }
+            }
+        }
+        return Err(Fail(StatusCode::INTERNAL_SERVER_ERROR, "the engine dropped the request".into()));
+    }
+    let (tx, out) = unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let m = tokio::select! { m = rx.recv() => m, _ = tx.closed() => return };
+            let (v, end) = match m {
+                Some(Msg::Text(s)) => (body(&s, Value::Null), false),
+                Some(Msg::Done { finish, prompt, cached, generated }) => {
+                    let mut r = body("", json!(finish));
+                    r["usage"] = usage(prompt, cached, generated);
+                    (r, true)
+                }
+                Some(Msg::Error(e)) => (json!({"error": {"message": e, "type": "server_error"}}), true),
+                None => return,
+            };
+            let _ = tx.send(v);
+            if end {
+                let _ = tx.send(Value::Null);
+                return;
+            }
+        }
+    });
+    Ok(sse(out))
+}
+
+async fn models(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(json!({"object": "list", "data": [{"id": app.name, "object": "model", "owned_by": "vega-moe", "context_length": app.max_ctx}]}))
+}
+async fn health(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(json!({"status": "ok", "model": app.name, "requests": app.waiting.load(Ordering::Relaxed)}))
+}
+
+async fn auth(State(app): State<Arc<App>>, r: Request, next: Next) -> Response {
+    if let Some(k) = &app.key {
+        let given = r.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+        // compared in full whatever differs, so the time taken says nothing about the key
+        let same = given.is_some_and(|g| g.len() == k.len() && g.bytes().zip(k.bytes()).fold(0, |a, (x, y)| a | (x ^ y)) == 0);
+        if !same {
+            return Fail(StatusCode::UNAUTHORIZED, "wrong or missing API key".into()).into_response();
+        }
+    }
+    next.run(r).await
+}
+
+pub struct Setup {
+    pub addr: String,
+    pub name: String,
+    pub key: Option<String>,
+    pub defaults: Params,
+}
+
+pub fn serve(e: Engine, tok: Tokenizer, template: Template, s: Setup) -> Result<()> {
+    let (jobs, rx) = mpsc::channel();
+    let (tok, waiting) = (Arc::new(tok), Arc::new(AtomicUsize::new(0)));
+    let app = Arc::new(App {
+        jobs, tok: tok.clone(), template, name: s.name, defaults: s.defaults, max_ctx: e.max_ctx, key: s.key, waiting: waiting.clone(), ids: AtomicU64::new(0),
+    });
+    let ending = Arc::new(AtomicBool::new(false));
+    let flag = ending.clone();
+    let engine = std::thread::Builder::new().name("engine".into()).spawn(move || work(e, tok, rx, waiting, flag))?;
+    let api = Router::new()
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/completions", post(complete))
+        .route("/v1/models", get(models))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), auth))
+        .route("/health", get(health))
+        .layer(DefaultBodyLimit::max(64 << 20))
+        .with_state(app);
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(async move {
+        let l = tokio::net::TcpListener::bind(&s.addr).await?;
+        eprintln!("serving on http://{}/v1", l.local_addr()?);
+        axum::serve(l, api)
+            .with_graceful_shutdown(async move {
+                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("a signal handler");
+                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+                eprintln!("stopping");
+                ending.store(true, Ordering::Relaxed); // the answer in progress ends here
+            })
+            .await?;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    // the server is gone and the queue with it; the cards must be idle before the process ends
+    engine.join().expect("the engine thread panicked");
+    Ok(())
+}

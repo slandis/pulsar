@@ -1,0 +1,85 @@
+# vega-moe
+
+An inference engine and OpenAI-compatible server in Rust and HIP for AMD gfx900 cards (Radeon Instinct MI25, Radeon Pro
+WX 9100). It runs Qwen4-35B-A3B, splits it over the installed cards, and keeps the 10.7 GiB engram table in system RAM.
+
+## Build and run
+
+Needs Rust, `hipcc` and the HIP runtime. rocBLAS is not used.
+
+    cargo build --release
+    vega-moe serve    -m MODEL_DIR --gpus all            # http://127.0.0.1:8080/v1
+    vega-moe run      -m MODEL_DIR --gpus all "Hello"
+    vega-moe bench    -m MODEL_DIR --gpus all
+    vega-moe drafts   -m MODEL_DIR --gpus all            # writing speed on real prompts, with and without drafts
+    vega-moe verify   -m MODEL_DIR                       # matrix kernels against a scalar reference, and their speed
+    vega-moe compare  -m MODEL_DIR --gpus all REF.json   # greedy token ids against another engine's
+    vega-moe tokenize -m MODEL_DIR < texts.json
+
+`--gpus all` ignores `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES`; without `--gpus` they apply. Other options:
+`--ctx`, `--chunk`, `--snapshots`, `--drafts 0` (no drafting), `--lookup 0` (no copying), `--engram-mmap` (leave the table in its file, in the page cache); for `serve` also
+`--host`, `--port`, `--api-key`. `VEGA_PROFILE=1` with `bench` prints the time of every kernel.
+
+The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/completions`, `/v1/models` and `/health`.
+
+## How it works
+
+- Each card holds a contiguous run of layers, chosen so that the fullest card holds as little as possible. While a prompt
+  is read the cards overlap on successive chunks; while text is written they take turns, so more cards add memory and
+  prompt speed but not writing speed.
+- Weights keep the GGUF's exact values, rearranged so that each lane of a wave owns a row (`src/pack.rs`, `kernels/common.h`).
+- The host picks 16 engram rows a token by hash and sends them to the first card.
+- Drafting: the model's own draft layer (MTP, on the last card) guesses up to 3 tokens ahead, and the model checks them in
+  one window. A guess stands only when it is the token the model picks itself, so drafts change the speed and not the
+  distribution of answers. Rounding differs a little between a window and single tokens, so a near-tie can fall the other
+  way. A window of 2 to 4 tokens costs about 1.5 single steps, one of 5 to 8 about 1.9 to 2.2; `--draft-min` and
+  `--draft-gain` say when the layer's guesses are worth one.
+- Copying: when the last 3 or more tokens have occurred before in the conversation, the text that followed them there is a
+  second source of guesses. It is used only when the draft layer's first guess agrees with it: 3 tokens, or 7 when 8 or
+  more tokens match. `--drafts 0` turns this off too.
+- A window reads each expert's weights once for up to 4 of the tokens that picked it (8 tokens pick about 35 different
+  experts, not 64), and small matrix products are cut into more, shorter waves: their time is that of one wave.
+- Taking guesses back costs no copies: the recurrent state stays at the last confirmed token and the next run first
+  applies the tokens that stood (`gdn_core` in `kernels/engine.hip`).
+- Copies of the recurrent state let a follow-up message continue without reading the conversation again.
+
+## Measured
+
+3x WX 9100 at 150 W, Qwen4-35B-A3B-UD-Q4_K_XL. Writing, tokens/s, up to 256 tokens a prompt (`vega-moe drafts`):
+
+| prompt | no drafts | draft layer | with copying | with copying, temperature 1 |
+|---|---|---|---|---|
+| story | 68 | 78 | 76 | 75 |
+| explanation | 68 | 85 | 83 | 85 |
+| code | 69 | 107 | 106 | 103 |
+| arithmetic | 69 | 101 | 100 | 99 |
+| JSON | 66 | 121 | 134 | 130 |
+| Chinese prose | 68 | 76 | 74 | 72 |
+| **new text, all** | 68 | 92 | 92 | 90 |
+| rename in a file | 67 | 107 | 202 | 191 |
+| extend a class | 68 | 104 | 149 | 176 |
+| summary of a document | 67 | 91 | 102 | 90 |
+| quotes from a document | 66 | 99 | 127 | 118 |
+| **repeating text, all** | 67 | 101 | 141 | 135 |
+
+The copying rule was tuned on these prompts. On a separate conversation, without drafts and with copying: adding comments
+to a file 61 and 170, returning that code again 64 and 207, a short question about it 63 and 94.
+Two cards, with copying: 92 for new text, 141 for repeating text.
+
+A single token takes about 16.4 ms, a window of 4 about 25.6 ms, one of 8 about 34.4 ms. Plain reads reach about 340 GB/s on
+this card, which bounds the large products.
+
+`vega-moe compare` also measures how far windows and single steps are apart, next to a yardstick: two single-step runs that
+differ only in how the prompt's beginning was read. Over 1052 tokens the best token differed 9 times with windows and 2
+times in the yardstick, always at near-ties (at most 0.08 logits).
+
+Reading, tokens/s (`vega-moe bench`; its writing column never
+drafts): 4096 tokens 1280 to 1420, 32768 tokens 1601; on 2 cards, before drafting was added, 1028 and 1097. 1024 tokens: about 930.
+
+## Limits
+
+- Only the geometry of Qwen4-35B-A3B; other models are refused at load. At least two 16 GB cards.
+- One request at a time; others wait in a queue.
+- Text only: the vision file (mmproj) is not used.
+
+The math follows `ref/mi-scream` (kernels) and llama.cpp's qwen4exp graph; the code is new.

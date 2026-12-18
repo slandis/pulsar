@@ -1,0 +1,464 @@
+//! Checks of the engine against independent references, and its benchmark.
+use crate::engine::{Engine, Want};
+use crate::gguf::{Gguf, Ty};
+use crate::hip::Gpu;
+use crate::{launch, pack};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Instant;
+
+/// Every matrix kernel against a scalar product over the GGUF's own rows, on one card.
+pub fn kernels(g: &Gguf, gpu: &Gpu) -> Result<()> {
+    let mut seen = vec![];
+    let names = [
+        "blk.0.attn_qkv_gate.weight", "blk.0.ffn_gate_exps.weight", "blk.24.ffn_gate_exps.weight", "output.weight",
+        "blk.0.ffn_gate_inp.weight", "blk.3.indexer.q_proj.weight", "blk.16.ffn_down_exps.weight",
+    ];
+    let mut seed = 1u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+    };
+    for name in names {
+        let t = g.tensor(name)?;
+        let sbs = t.cols / 256;
+        if pack::super_words(t.ty).is_none() || seen.contains(&(t.ty, sbs)) {
+            continue;
+        }
+        seen.push((t.ty, sbs));
+        let rows = 128.min(t.rows);
+        let raw: Vec<&[u8]> = (0..rows).map(|r| t.row(r)).collect();
+        let p = pack::pack(t.ty, t.cols, &raw);
+        let w = gpu.upload(&p.words)?;
+        // (tokens, waves, 64s of columns a wave or 0 for an equal share of all)
+        let whole = [(1, 4), (1, 8), (4, 2), (4, 4), (4, 8), (8, 4), (8, 8), (16, 1), (16, 4)].map(|(tb, w)| (tb, w, 0));
+        let fine = [(1, 8, 1), (4, 8, 1), (8, 8, 1), (4, 16, 2), (8, 16, 2)];
+        for (tb, waves, cells) in whole.into_iter().chain(fine) {
+            let of = if cells == 0 { t.cols } else { waves * cells * 64 };   // columns of one partial sum
+            if if cells == 0 { sbs % waves != 0 } else { t.cols % of != 0 || !matches!(t.ty as i32, 0 | 8 | 30) } {
+                continue;
+            }
+            let segs = t.cols / of;
+            let x: Vec<f32> = (0..t.cols * tb).map(|_| rnd()).collect();
+            let dx = gpu.upload(&x)?;
+            let one = p.groups * 64 * tb;
+            let dy = gpu.alloc(segs * one * 4)?;
+            let name = if cells == 0 { format!("mm_{}_{tb}_{waves}", t.ty as i32) } else { format!("mf_{}_{tb}_{waves}_{cells}", t.ty as i32) };
+            launch!(gpu, &name, (p.groups * segs, 1), 64 * waves; &w, &dx, &dy, of, segs, p.groups)?;
+            let mut parts = vec![0f32; segs * one];
+            gpu.get(&mut parts, dy.ptr)?;
+            gpu.sync()?;
+            let y: Vec<f32> = (0..rows * tb).map(|i| parts.iter().skip(i).step_by(one).sum()).collect();
+            let (mut row, mut worst) = (vec![0f32; t.cols], 0f64);
+            for r in 0..rows {
+                pack::dequant_row(t.ty, t.row(r), &mut row);
+                for k in 0..tb {
+                    let (mut s, mut a) = (0f64, 0f64);
+                    for c in 0..t.cols {
+                        let v = row[c] as f64 * x[c * tb + k] as f64;
+                        s += v;
+                        a += v.abs();
+                    }
+                    worst = worst.max((s - y[r * tb + k] as f64).abs() / a.max(1e-30));
+                }
+            }
+            println!("{:<6} {:>5} cols, {tb:>2} tokens, {waves} waves{}: largest error {worst:.1e}", format!("{:?}", t.ty), t.cols, if cells == 0 { String::new() } else { format!(" of {} columns", cells * 64) });
+            ensure!(worst < 2e-6, "{name}: the kernel does not compute the matrix product");
+        }
+    }
+    ensure!(seen.iter().any(|s| s.0 == Ty::Q8_0), "nothing was checked");
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct Reference {
+    prompt: Vec<i32>,
+    tokens: Vec<i32>,
+}
+
+/// Greedy continuation of `prompt`. `chunked`: read the prompt in chunks, else token by token.
+pub fn greedy(e: &mut Engine, prompt: &[i32], n: usize, chunked: bool) -> Result<Vec<i32>> {
+    e.reset()?;
+    let (last, head) = prompt.split_last().context("an empty prompt")?;
+    if chunked {
+        e.read(head, |_| true)?;
+    } else {
+        for t in head {
+            e.step(*t, Want::Nothing)?;
+        }
+    }
+    e.step(*last, Want::Best)?;
+    let mut out = vec![e.best(0)];
+    while out.len() < n {
+        e.step(*out.last().unwrap(), Want::Best)?;
+        out.push(e.best(0));
+    }
+    Ok(out)
+}
+
+/// Greedy streams against another engine's: {"name": {"prompt": [ids], "tokens": [ids]}}.
+pub fn compare(e: &mut Engine, file: &Path) -> Result<()> {
+    let refs: BTreeMap<String, Reference> = serde_json::from_slice(&std::fs::read(file)?)?;
+    for (name, r) in &refs {
+        for chunked in [false, true] {
+            let out = greedy(e, &r.prompt, r.tokens.len(), chunked)?;
+            let same = out.iter().zip(&r.tokens).take_while(|(a, b)| a == b).count();
+            println!("{name:<12} {:<14} {same} of {} tokens agree", if chunked { "chunked" } else { "token by token" }, r.tokens.len());
+            if same < r.tokens.len() {
+                // a real difference, or two candidates the engines' roundings order differently?
+                let ctx: Vec<i32> = r.prompt.iter().chain(&out[..same]).copied().collect();
+                let l = logits(e, &ctx, chunked)?;
+                let (a, b) = (out[same] as usize, r.tokens[same] as usize);
+                let rank = l.iter().filter(|v| **v > l[b]).count() + 1;
+                println!("    ours {a}, the reference's {b} is our rank {rank}, {:.3} logits behind", l[a] - l[b]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The longest prompt of a reference file, with its continuation.
+pub fn longest_prompt(file: &Path) -> Result<Vec<i32>> {
+    let refs: BTreeMap<String, Reference> = serde_json::from_slice(&std::fs::read(file)?)?;
+    let r = refs.into_values().max_by_key(|r| r.prompt.len()).context("an empty reference file")?;
+    Ok([r.prompt, r.tokens].concat())
+}
+
+/// Prompt reading at some lengths, then decoding right after each.
+pub fn bench(e: &mut Engine, lengths: &[usize], gen_tokens: usize) -> Result<()> {
+    // varied ids so that routing and the engram see ordinary spread; fixed, so that runs compare
+    let ids = |n: usize| -> Vec<i32> { (0..n).map(|i| 1000 + (((i as u64).wrapping_mul(2654435761) >> 7) % 60000) as i32).collect() };
+    e.read(&ids(64), |_| true)?; // warm-up
+    e.step(1000, Want::Best)?;
+    crate::hip::report(e.first_gpu(), "warm-up", 1);
+    println!("{:>8} {:>14} {:>14}", "prompt", "read tok/s", "write tok/s");
+    for &n in lengths {
+        e.reset()?;
+        e.sync()?;
+        let p = ids(n);
+        let t0 = Instant::now();
+        e.read(&p, |_| true)?;
+        e.sync()?;
+        let read = n as f64 / t0.elapsed().as_secs_f64();
+        crate::hip::report(e.first_gpu(), "reading, a token", n);
+        e.step(1000, Want::Best)?;
+        let t0 = Instant::now();
+        for _ in 0..gen_tokens {
+            e.step(e.best(0), Want::Best)?;
+        }
+        println!("{n:>8} {read:>14.1} {:>14.1}", gen_tokens as f64 / t0.elapsed().as_secs_f64());
+        crate::hip::report(e.first_gpu(), "writing, a token", gen_tokens);
+    }
+    Ok(())
+}
+
+/// The logits after `toks`.
+fn logits(e: &mut Engine, toks: &[i32], chunked: bool) -> Result<Vec<f32>> {
+    e.reset()?;
+    let (last, head) = toks.split_last().context("no tokens")?;
+    if chunked {
+        e.read(head, |_| true)?;
+    } else {
+        for t in head {
+            e.step(*t, Want::Nothing)?;
+        }
+    }
+    e.step(*last, Want::Logits)?;
+    Ok(e.logits(0).to_vec())
+}
+
+/// KL divergence of two next-token distributions.
+fn kl(a: &[f32], b: &[f32]) -> f64 {
+    let lse = |v: &[f32]| {
+        let m = v.iter().cloned().fold(f32::MIN, f32::max) as f64;
+        m + v.iter().map(|x| (*x as f64 - m).exp()).sum::<f64>().ln()
+    };
+    let (za, zb) = (lse(a), lse(b));
+    a.iter().zip(b).map(|(x, y)| ((*x as f64 - za).exp()) * ((*x as f64 - za) - (*y as f64 - zb))).sum()
+}
+
+/// The prompt path against the one-token path, at lengths on both sides of where the attention turns sparse (2051).
+pub fn paths(e: &mut Engine, text: &[i32], lengths: &[usize]) -> Result<()> {
+    for n in lengths.iter().copied() {
+        let p: Vec<i32> = text.iter().cycle().take(n).copied().collect();
+        let (a, b) = (logits(e, &p, false)?, logits(e, &p, true)?);
+        let top = |v: &[f32]| (0..v.len()).max_by(|i, j| v[*i].total_cmp(&v[*j])).unwrap();
+        let d = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        println!("{n:>6} tokens: KL {:.2e}, largest logit difference {d:.3}, same best token: {}", kl(&a, &b), top(&a) == top(&b));
+        if kl(&a, &b) > 1e-3 {
+            explain(e, &p)?;
+        }
+    }
+    // a conversation continued from a snapshot equals the one read in full
+    let p: Vec<i32> = text.iter().cycle().take(700).copied().collect();
+    let full = logits(e, &p, true)?;
+    e.reset()?;
+    e.read(&p[..600], |_| true)?;
+    e.save()?;
+    e.read(&[11, 12, 13, 14, 15, 16, 17, 18, 19, 20], |_| true)?;
+    let at = e.resume(&p)?;
+    ensure!(at == 600, "resumed at {at}, expected 600");
+    e.read(&p[600..699], |_| true)?;
+    e.step(p[699], Want::Logits)?;
+    println!("resumed from a snapshot: KL {:.2e}", kl(&full, e.logits(0)));
+    ensure!(kl(&full, e.logits(0)) < 0.05, "a resumed conversation differs from one read in full");
+    Ok(())
+}
+
+/// Why two reads of the same tokens part ways. Where both paths pick the same experts their outputs must agree as well
+/// as their inputs do; where they pick different ones, the 8th and 9th router logits must be as good as tied.
+fn explain(e: &mut Engine, p: &[i32]) -> Result<()> {
+    let mut runs = vec![];
+    for chunked in [false, true] {
+        e.tap(true);
+        logits(e, p, chunked)?;
+        let mut t = e.tap(false);
+        t.sort_by_key(|t| (t.layer, t.token));
+        runs.push(t);
+    }
+    let rel = |a: &[f32], b: &[f32]| {
+        let d: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+        (d / a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().max(1e-30)).sqrt()
+    };
+    let (mut flips, mut same, mut worst_gain, mut first) = (0, 0, 0f64, vec![]);
+    ensure!(runs[0].len() == runs[1].len());
+    for (a, b) in runs[0].iter().zip(&runs[1]) {
+        let sorted = |t: &[i32]| {
+            let mut v = t.to_vec();
+            v.sort();
+            v
+        };
+        let input = rel(&a.input, &b.input);
+        if sorted(&a.sel) == sorted(&b.sel) {
+            same += 1;
+            worst_gain = worst_gain.max(rel(&a.output, &b.output) / input.max(1e-6));
+        } else {
+            flips += 1;
+            if first.len() < 4 {
+                let gap = |r: &[f32]| {
+                    let mut v = r.to_vec();
+                    v.sort_by(|x, y| y.total_cmp(x));
+                    v[7] - v[8]
+                };
+                first.push(format!(
+                    "    layer {} token {}: experts differ, 8th and 9th router logits {:.1e} / {:.1e} apart, inputs {input:.1e} apart",
+                    a.layer, a.token, gap(&a.router), gap(&b.router)
+                ));
+            }
+        }
+    }
+    println!("    same experts {same} times (outputs at most {worst_gain:.1} x as far apart as inputs), different {flips} times; the first:");
+    first.iter().for_each(|f| println!("{f}"));
+    Ok(())
+}
+
+/// What the card gets out of the matrix kernels: big matrices, launches back to back.
+pub fn speed(gpu: &Gpu) -> Result<()> {
+    let time = |n: usize, mut f: Box<dyn FnMut() -> Result<()> + '_>| -> Result<f64> {
+        let mut run = |n: usize| -> Result<f64> {
+            gpu.sync()?;
+            let t0 = Instant::now();
+            for _ in 0..n {
+                f()?;
+            }
+            gpu.sync()?;
+            Ok(t0.elapsed().as_secs_f64() / n as f64)
+        };
+        run(n)?;
+        run(n)
+    };
+    println!("an empty launch: {:.1} us", 1e6 * time(2000, Box::new(|| launch!(gpu, "nothing", (1, 1), 64;)))?);
+    for (ty, groups, tbs) in [(Ty::Q8_0, 193, 32), (Ty::Q8_0, 32, 32), (Ty::Q4K, 193, 32), (Ty::Q6K, 193, 32), (Ty::Q8_0, 193, 1)] {
+        let bytes = groups * 64 * 8 * pack::super_words(ty).unwrap() * 4;
+        let w = gpu.zeros(bytes)?;
+        for (tb, waves) in [(1, 8), (4, 2), (4, 8), (8, 8), (16, 4)] {
+            let blocks = if tb < 16 { 1 } else { tbs };
+            let (x, y) = (gpu.zeros(blocks * tb * 2048 * 4)?, gpu.zeros(blocks * tb * groups * 64 * 4)?);
+            let name = format!("mm_{}_{tb}_{waves}", ty as i32);
+            let s = time(200, Box::new(|| launch!(gpu, &name, (groups, blocks), 64 * waves; &w, &x, &y, 2048usize, 1usize, groups)))?;
+            println!(
+                "{:<5} {:>5} x 2048, {:>3} tokens, {waves} waves: {:>7.1} us, {:>5.0} GB/s of weights, {:>5.2} T multiply-adds/s",
+                format!("{ty:?}"), groups * 64, blocks * tb, s * 1e6, bytes as f64 / s / 1e9, (groups * 64 * 2048 * blocks * tb) as f64 / s / 1e12
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Windows of drafts against the one-token path: some drafts are the text's own next tokens, the rest wrong; the wrong ones
+/// are taken back. Every row that counts must predict what the one-token path predicts there.
+pub fn windows(e: &mut Engine, text: &[i32], start: usize, n: usize) -> Result<()> {
+    let p: Vec<i32> = text.iter().cycle().take(start + n).copied().collect();
+    e.reset()?;
+    e.read(&p[..start], |_| true)?;
+    let mut want = vec![];
+    for t in &p[start..] {
+        e.step(*t, Want::Logits)?;
+        want.push(e.logits(0).to_vec());
+    }
+    // The yardstick: how far apart two correct runs are when only the rounding differs. The same single steps, after the
+    // beginning has been read a token at a time instead of in chunks.
+    let top = |v: &[f32]| (0..v.len()).max_by(|i, j| v[*i].total_cmp(&v[*j])).unwrap();
+    let summary = |name: &str, d: &[(f64, f32)], n: usize| {
+        let mut k: Vec<f64> = d.iter().map(|x| x.0).collect();
+        k.sort_by(f64::total_cmp);
+        let q = |f: f64| k[((k.len() - 1) as f64 * f) as usize];
+        let flips: Vec<f32> = d.iter().map(|x| x.1).filter(|g| *g > 0.0).collect();
+        let gap = flips.iter().copied().fold(0.0, f32::max);
+        println!("{name}, {n} tokens after {start}: KL median {:.1e}, 90 % {:.1e}, 99 % {:.1e}, largest {:.1e}; another best token {} times (at most {gap:.2} logits apart)", q(0.5), q(0.9), q(0.99), q(1.0), flips.len());
+        (q(0.5), q(0.9))
+    };
+    // KL, and by how much `a` prefers its best token over `b`'s when they differ
+    let against = |a: &[f32], b: &[f32]| (kl(a, b), a[top(a)] - a[top(b)]);
+    e.reset()?;
+    for t in &p[..start] {
+        e.step(*t, Want::Nothing)?;
+    }
+    let mut yard = vec![];
+    for (i, t) in p[start..].iter().enumerate() {
+        e.step(*t, Want::Logits)?;
+        yard.push(against(&want[i], e.logits(0)));
+    }
+    summary("  yardstick", &yard, n);
+    e.reset()?;
+    e.read(&p[..start], |_| true)?;
+    let (mut at, mut round, mut diffs) = (0, 0usize, vec![]);
+    while at < n {
+        // lengths 1 to 8, every count of right drafts in each; now and then a plain step, a draft, a save
+        let len = (1 + round % 8).min(n - at);
+        let right = (round / 8 % 8 + 1).min(len);
+        let mut w = p[start + at..][..len].to_vec();
+        w[right..].iter_mut().for_each(|t| *t = (*t + 4321) % 90000);
+        if round % 7 == 3 {
+            e.draft(p[start + at], 3, 0.0, 0.0, &[])?;
+        }
+        if round % 11 == 5 {
+            e.step(w[0], Want::Logits)?;
+        } else {
+            e.window(&w, Want::Logits)?;
+        }
+        let right = if round % 11 == 5 { 1 } else { right };
+        for i in 0..right {
+            let (a, b) = (&want[at + i], e.logits(i));
+            ensure!(e.best(i) == top(b) as i32, "the GPU's best token is not its logits' best");
+            diffs.push(against(a, b));
+        }
+        if round % 11 != 5 {
+            e.keep(right)?;
+        }
+        at += right;
+        round += 1;
+        if round % 13 == 9 && at < n {
+            // away and back: the state must survive a snapshot taken right after a window
+            e.save()?;
+            e.read(&[7, 8, 9, 10, 11], |_| true)?;
+            let to = e.resume(&p)?;
+            ensure!(to == start + at, "came back to {to}, expected {}", start + at);
+        }
+    }
+    let (half, most) = summary("  windows  ", &diffs, n);
+    ensure!(half < 1e-4 && most < 1e-2, "windows do not predict what single tokens do");
+    Ok(())
+}
+
+/// An ordinary text for checks and benchmarks (an early README of this project).
+pub const DOC: &str = include_str!("bench_doc.txt");
+
+/// What a run of 1 to 8 tokens costs, and what 1 to 3 drafts do.
+fn costs(e: &mut Engine, text: &[i32]) -> Result<()> {
+    let at = |i: usize| text[i % text.len()];
+    e.reset()?;
+    e.read(&text.iter().cycle().take(600).copied().collect::<Vec<_>>(), |_| true)?;
+    let (mut i, mut line) = (600, String::new());
+    for len in 1..=8 {
+        let mut s = 0.0;
+        for round in 0..120 {
+            let w: Vec<i32> = (0..len).map(|k| at(i + k)).collect();
+            let t0 = Instant::now();
+            if len == 1 { e.step(w[0], Want::Best)? } else { e.window(&w, Want::Best)? }
+            s += if round >= 20 { t0.elapsed().as_secs_f64() } else { 0.0 };
+            if len > 1 {
+                e.keep(len)?;
+            }
+            i += len;
+        }
+        line += &format!(" {:.2}", s * 10.0);
+        crate::hip::report(e.first_gpu(), &format!("a run of {len}"), 120);
+    }
+    line += " ms for 1 to 8 tokens;";
+    for n in 1..=3 {
+        let mut s = 0.0;
+        for _ in 0..50 {
+            e.step(at(i), Want::Best)?;
+            i += 1;
+            let t0 = Instant::now();
+            e.draft(at(i), n, 0.0, 0.0, &[])?;
+            s += t0.elapsed().as_secs_f64();
+        }
+        line += &format!(" {:.2}", s * 20.0);
+    }
+    println!("{line} ms for 1 to 3 drafts");
+    crate::hip::report(e.first_gpu(), "drafts", 300);
+    Ok(())
+}
+
+const PROMPTS: [(&str, &str); 10] = [
+    ("prose", "Write a short story about a lighthouse keeper who finds a message in a bottle."),
+    ("explain", "Explain how a refrigerator works to a curious teenager."),
+    ("code", "Write a Python class for an LRU cache with get and put, and unit tests for it."),
+    ("math", "A train leaves at 9:15 and covers 240 km at 80 km/h, waits 25 minutes, then covers 150 km at 100 km/h. When does it arrive? Show each step."),
+    ("json", "Give a JSON array of the eight planets with fields name, diameter_km, moons and has_rings."),
+    ("chinese", "用中文介绍一下长城的历史。"),
+    // answers that repeat parts of the question
+    ("edit", concat!("Rename the struct Sampler to TokenPicker in this file and give back the whole file:\n\n", include_str!("sample.rs"))),
+    ("extend", concat!("Add a method `mean` with a doc comment that returns the average of the weights, and print the whole class again.\n\nclass Histogram:\n    \"\"\"Counts of values in equal bins.\"\"\"\n\n    def __init__(self, low, high, bins):\n        self.low = low\n        self.high = high\n        self.weights = [0.0] * bins\n\n    def add(self, value, weight=1.0):\n        \"\"\"Adds a value; values outside the range are ignored.\"\"\"\n        if not self.low <= value < self.high:\n            return False\n        index = int((value - self.low) / (self.high - self.low) * len(self.weights))\n        self.weights[index] += weight\n        return True\n\n    def total(self):\n        \"\"\"Returns the sum of the weights.\"\"\"\n        return sum(self.weights)\n")),
+    ("summary", concat!("Summarize this document in about 150 words:\n\n", include_str!("bench_doc.txt"))),
+    ("quote", concat!("List the limits this document states, quoting each one exactly:\n\n", include_str!("bench_doc.txt"))),
+];
+
+/// Writing speed on real prompts, without drafts and with each rule (`Engine::draft_min`, `draft_gain`, `lookup`).
+pub fn drafts(e: &mut Engine, tok: &crate::tokenizer::Tokenizer, t: &crate::chat::Template, p: &crate::sample::Params, n: usize, rules: &[(f32, f32, usize)]) -> Result<()> {
+    let max = e.drafts;
+    ensure!(max > 0, "drafts are off");
+    costs(e, &tok.encode(DOC))?;
+    let mut base = vec![];
+    println!("temperature {}; tokens a second (tokens a run; drafts stood / tried by place)", p.temperature);
+    for rule in std::iter::once(None).chain(rules.iter().copied().map(Some)) {
+        let (min, gain, lookup) = rule.unwrap_or_default();
+        (e.draft_min, e.draft_gain, e.lookup) = (min, gain, lookup);
+        e.drafts = if rule.is_some() { max } else { 0 };
+        println!("{}", rule.map_or("no drafts".into(), |r| format!("least chance {}, gain {}, lookup {}", r.0, r.1, r.2)));
+        let (mut tokens, mut secs) = ([0; 2], [0.0; 2]);
+        for (i, (name, text)) in PROMPTS.iter().enumerate() {
+            let ids = tok.encode(&t.render(tok, &[serde_json::json!({"role": "user", "content": text})], None, Some("off"))?);
+            e.reset()?;
+            let mut p = p.clone();
+            p.seed = Some(1);
+            let s = crate::server::generate(e, tok, &ids, n, p, &[], |_| true)?;
+            let w = s.generated - 1;
+            let k = (i >= 6) as usize;
+            tokens[k] += w;
+            secs[k] += s.write_s;
+            let mut note = String::new();
+            if rule.is_none() {
+                base.push(s.tokens);
+            } else {
+                let same = s.tokens.iter().zip(&base[i]).take_while(|(a, b)| a == b).count();
+                let show = |k: usize, name: &str| {
+                    let n = s.tried[k].iter().rposition(|x| *x > 0).map_or(0, |i| i + 1);
+                    if n == 0 { String::new() } else { format!("; {name} {:?} / {:?}", &s.stood[k][..n], &s.tried[k][..n]) }
+                };
+                note = format!("({:.2}{}{})", w as f64 / s.runs as f64, show(0, "layer"), show(1, "copied"));
+                if same < s.tokens.len().max(base[i].len()) {
+                    note += &format!(" same text for {same} of {} tokens", base[i].len());
+                }
+            }
+            println!("    {name:<8} {:>6.1} {note}", w as f64 / s.write_s);
+        }
+        println!("    all new  {:>6.1}\n    all rest {:>6.1}", tokens[0] as f64 / secs[0], tokens[1] as f64 / secs[1]);
+        crate::hip::report(e.first_gpu(), "writing, a token", tokens[0] + tokens[1]);
+    }
+    Ok(())
+}

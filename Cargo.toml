@@ -1,0 +1,25 @@
+[package]
+name = "vega-moe"
+version = "0.1.0"
+edition = "2024"
+description = "MoE inference engine and OpenAI-compatible server for AMD gfx900 (Vega 10) GPUs"
+
+[dependencies]
+aho-corasick = "1"
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+fancy-regex = "0.14"
+half = "2"
+libc = "0.2"
+memmap2 = "0.9"
+minijinja = { version = "2", features = ["preserve_order", "json", "loop_controls"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal"] }
+tokio-stream = "0.1"
+
+[profile.release]
+debug = 1
