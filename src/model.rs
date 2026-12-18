@@ -1,4 +1,5 @@
 //! The model on the cards: checks the GGUF's geometry, divides the layers between the cards and uploads the weights.
+use crate::dflash;
 use crate::gguf::{Gguf, Tensor};
 use crate::hip::{Buf, Gpu};
 use crate::pack::{self, Packed};
@@ -139,6 +140,13 @@ pub struct Moe {
     pub sh_down: Mat,
 }
 
+/// The experts a card runs for a layer of another card: every P-th.
+pub struct Share {
+    pub gate: Mat,
+    pub up: Mat,
+    pub down: Mat,
+}
+
 pub struct Ple {
     pub kv: Mat,
     pub norm_key: Buf,
@@ -170,9 +178,10 @@ pub struct Mtp {
     pub hc: Hc,
 }
 
-struct Up<'a> {
-    g: &'a Gguf,
-    gpu: &'a Gpu,
+/// Uploads a GGUF's tensors to a card.
+pub struct Up<'a> {
+    pub g: &'a Gguf,
+    pub gpu: &'a Gpu,
 }
 impl Up<'_> {
     fn put(&self, p: Packed) -> Result<Mat> {
@@ -190,10 +199,37 @@ impl Up<'_> {
         let rows: Vec<&[u8]> = parts.iter().flat_map(|(t, r)| r.clone().map(|i| t.row(i))).collect();
         self.put(pack::pack(ty, cols, &rows))
     }
-    fn mat(&self, name: &str, cols: usize, rows: usize) -> Result<Mat> {
+    /// `stack`, whole tensors of any types: where they differ, as BF16.
+    pub fn stack_any(&self, names: &[String], cols: usize) -> Result<Mat> {
+        let parts = names.iter().map(|n| self.g.tensor(n)).collect::<Result<Vec<_>>>()?;
+        ensure!(parts.iter().all(|t| t.cols == cols), "{names:?}: expected rows of {cols}");
+        if parts.iter().all(|t| t.ty == parts[0].ty) {
+            return self.stack(&names[0], &parts.iter().map(|t| (*t, 0..t.rows)).collect::<Vec<_>>());
+        }
+        let bytes = |t: &Tensor| pack::floats(t).iter().flat_map(|v| half::bf16::from_f32(*v).to_le_bytes()).collect::<Vec<u8>>();
+        let all: Vec<u8> = parts.iter().flat_map(bytes).collect();
+        self.put(pack::pack(crate::gguf::Ty::BF16, cols, &all.chunks_exact(2 * cols).collect::<Vec<_>>()))
+    }
+    /// Experts k, k + p, ... of layer `l`.
+    fn share(&self, l: usize, k: usize, p: usize) -> Result<Share> {
+        let part = |name: &str, cols: usize, rows: usize| {
+            let name = format!("blk.{l}.ffn_{name}_exps.weight");
+            let t = self.g.shaped(&name, cols, rows * EXPERTS)?;
+            self.stack(&name, &(k..EXPERTS).step_by(p).map(|e| (t, e * rows..(e + 1) * rows)).collect::<Vec<_>>())
+        };
+        Ok(Share { gate: part("gate", N, FF)?, up: part("up", N, FF)?, down: part("down", FF, N)? })
+    }
+    /// Columns `from` to `from + cols` of a matrix.
+    pub fn columns(&self, name: &str, from: usize, cols: usize) -> Result<Mat> {
+        let t = self.g.tensor(name)?;
+        ensure!(from + cols <= t.cols && from % 256 == 0 && pack::super_words(t.ty).is_some(), "{name}: no such columns");
+        let (a, b) = (t.ty.row_bytes(from), t.ty.row_bytes(from + cols));
+        self.put(pack::pack(t.ty, cols, &(0..t.rows).map(|r| &t.row(r)[a..b]).collect::<Vec<_>>()))
+    }
+    pub fn mat(&self, name: &str, cols: usize, rows: usize) -> Result<Mat> {
         self.stack(name, &[(self.g.shaped(name, cols, rows)?, 0..rows)])
     }
-    fn f32s(&self, name: &str, n: usize) -> Result<Buf> {
+    pub fn f32s(&self, name: &str, n: usize) -> Result<Buf> {
         let t = self.g.tensor(name)?;
         ensure!(t.cols * t.rows == n, "{name} holds {} values, expected {n}", t.cols * t.rows);
         self.gpu.upload(&pack::floats(&t))
@@ -322,41 +358,65 @@ pub struct Loaded {
     pub layers: Vec<Layer>,
     pub head: Option<Head>,
     pub mtp: Option<Mtp>,
+    pub taps: Option<dflash::Taps>,
+    pub dflash: Option<dflash::Weights>,
+    /// by layer, for the other cards' layers; empty when the experts are not shared out
+    pub shares: Vec<Option<Share>>,
 }
 
-pub fn load(g: &Gguf, cfg: &Config, gpus: Vec<Gpu>, mtp: bool) -> Result<Vec<Loaded>> {
+pub fn load(g: &Gguf, cfg: &Config, gpus: Vec<Gpu>, mtp: bool, df: Option<&Gguf>, share: bool) -> Result<Vec<Loaded>> {
     let one = |l: usize| bytes_of(g, &g.names().filter(|n| n.starts_with(&format!("blk.{l}."))).cloned().collect::<Vec<_>>());
     let layer_bytes = (0..cfg.layers).map(one).collect::<Result<Vec<_>>>()?;
-    let head_bytes = bytes_of(g, &["output.weight".into()])? + if mtp { one(cfg.layers)? } else { 0 };
+    let head_bytes = bytes_of(g, &["output.weight".into()])? + if mtp { one(cfg.layers)? } else { 0 } + df.map_or(Ok(0), dflash::bytes)?;
+    let tapped = df.map_or(Ok(vec![]), |d| dflash::check(d, cfg))?;
     let n = gpus.len().min(cfg.layers);
     let parts = split(&layer_bytes, head_bytes, n);
     ensure!(parts[0].contains(&cfg.ple_layer), "the engram layer {} must be on the first card", cfg.ple_layer);
-    for (gpu, r) in gpus.iter().zip(&parts) {
+    // A card's share of the others' experts, beside its own layers: only when every card has room left for a long context
+    let experts = |l: usize| bytes_of(g, &["gate", "up", "down"].map(|n| format!("blk.{l}.ffn_{n}_exps.weight")));
+    let mut extra = vec![0; n];
+    if share && n >= 3 {
+        let mut fits = true;
+        for ((x, gpu), r) in extra.iter_mut().zip(&gpus).zip(&parts) {
+            *x = (0..cfg.layers).filter(|l| !r.contains(l)).map(experts).sum::<Result<usize>>()? / n;
+            let own = layer_bytes[r.clone()].iter().sum::<usize>() + if r.end == cfg.layers { head_bytes } else { 0 };
+            fits &= (own + *x) * 102 / 100 + (5 << 29) <= gpu.mem()?.0;
+        }
+        if !fits {
+            eprintln!("no room to share the experts out between the cards");
+            extra.fill(0);
+        }
+    }
+    let sharing = extra[0] > 0;
+    for ((gpu, r), extra) in gpus.iter().zip(&parts).zip(&extra) {
         let need = layer_bytes[r.clone()].iter().sum::<usize>() + if r.end == cfg.layers { head_bytes } else { 0 };
         let (free, total) = gpu.mem()?;
         let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
         eprintln!(
-            "card {} {} [{}]: layers {}-{}{}, {:.1} GiB of weights ({:.1} of {:.1} GiB free)",
+            "card {} {} [{}]: layers {}-{}{}, {:.1} GiB of weights{} ({:.1} of {:.1} GiB free)",
             gpu.dev, gpu.name, gpu.bus, r.start, r.end - 1, match (r.end == cfg.layers, mtp) {
                 (true, true) => " + head + draft layer",
                 (true, false) => " + head",
                 _ => "",
             },
-            gib(need), gib(free), gib(total)
+            gib(need), if sharing { format!(" and {:.1} GiB of the others' experts", gib(*extra)) } else { String::new() }, gib(free), gib(total)
         );
         if need * 103 / 100 + (1 << 30) > free {
             bail!("the weights do not fit: card {} would need {:.1} GiB and has {:.1} GiB free. Use more cards or a smaller quantization", gpu.dev, gib(need) + 1.0, gib(free));
         }
     }
+    let tapped = &tapped;
     std::thread::scope(|s| {
         let h: Vec<_> = gpus
             .into_iter()
             .zip(parts)
-            .map(|(gpu, r)| {
+            .enumerate()
+            .map(|(k, (gpu, r))| {
                 s.spawn(move || -> Result<Loaded> {
                     gpu.bind()?;
                     let up = Up { g, gpu: &gpu };
                     let last = r.end == cfg.layers;
+                    let own = r.clone();
                     let layers = r.map(|l| up.layer(cfg, l).with_context(|| format!("loading layer {l}"))).collect::<Result<Vec<_>>>()?;
                     let head = if last {
                         Some(Head { hc: up.hc("output_hc", "down", 256)?, out: up.mat("output.weight", N, cfg.vocab)? })
@@ -375,7 +435,20 @@ pub fn load(g: &Gguf, cfg: &Config, gpus: Vec<Gpu>, mtp: bool) -> Result<Vec<Loa
                     } else {
                         None
                     };
-                    Ok(Loaded { gpu, layers, head, mtp })
+                    let taps = match df {
+                        Some(d) => dflash::Taps::load(&Up { g: d, gpu: &gpu }, &layers, tapped).context("loading the DFlash drafter")?,
+                        None => None,
+                    };
+                    let dflash = match df {
+                        Some(d) if last => Some(dflash::Weights::load(&Up { g: d, gpu: &gpu }).context("loading the DFlash drafter")?),
+                        _ => None,
+                    };
+                    let shares = if sharing {
+                        (0..cfg.layers).map(|l| if own.contains(&l) { Ok(None) } else { up.share(l, k, n).map(Some) }).collect::<Result<_>>()?
+                    } else {
+                        vec![]
+                    };
+                    Ok(Loaded { gpu, layers, head, mtp, taps, dflash, shares })
                 })
             })
             .collect();

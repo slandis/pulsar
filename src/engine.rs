@@ -2,14 +2,15 @@
 //!
 //! Two shapes share the kernels: decoding (one token, TB 1) and reading a prompt (chunks of up to `chunk` tokens in
 //! blocks of 16). While a prompt is read the cards overlap: card 1 works on chunk i while card 0 is on chunk i + 1.
+use crate::dflash::{self, Dflash};
 use crate::engram::Tables;
 use crate::gguf::Gguf;
 use crate::hip::{Buf, Event, Gpu, Pinned};
 use crate::launch;
-use crate::model::{self, Attn, Config, D, FF, Gdn, Hc, Layer, Loaded, Mat, Mixer, Moe, N, Ple};
-use anyhow::{Result, bail, ensure};
+use crate::model::{self, Attn, Config, D, FF, Gdn, Hc, Layer, Loaded, Mat, Mixer, Moe, N, Ple, Share};
+use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 const F: usize = 4; // bytes of an f32
 const INBOX: usize = 2; // chunks that can wait between two cards
@@ -112,8 +113,39 @@ struct MtpMem {
     upto: usize,
 }
 
+/// What a card adds to the DFlash drafter's input.
+struct TapMem {
+    w: dflash::Taps,
+    /// the tapped layers' rows side by side, [tb][taps][N][TB]
+    x: Buf,
+    /// the sum over the taps up to this card, [tb][N][TB]
+    feat: Buf,
+    own: Buf,
+}
+
+/// Host memory through which the cards hand each other a window's tokens (kernels/share.h): box and flag 0 for the card whose
+/// layer runs, c + 1 for the answer of card c.
+struct Exchange {
+    boxes: Pinned<f32>,
+    flags: Pinned<i32>,
+    bad: Pinned<i32>,
+    seq: Cell<i32>,
+}
+const BOX: usize = 1024 + WINDOW * N;
+const FLAG: usize = 1024;
+
+/// All cards at work on the experts of one card's layers.
+struct Team<'a> {
+    x: &'a Exchange,
+    cards: usize,
+    home: usize,
+    others: Vec<(usize, &'a Card)>,
+}
+
 struct Inbox {
     buf: [Buf; INBOX],
+    /// the sum over the drafter's taps so far
+    feat: Option<[Buf; INBOX]>,
     /// recorded by this card once it has copied a chunk out
     taken: [Event; INBOX],
 }
@@ -158,6 +190,11 @@ struct Card {
     /// last card
     head: Option<(model::Head, Out)>,
     mtp: Option<MtpMem>,
+    taps: Option<TapMem>,
+    /// last card
+    dflash: Option<Dflash>,
+    /// by layer: this card's experts of other cards' layers
+    shares: Vec<Option<Share>>,
     tap: RefCell<Option<Vec<MoeTap>>>,
 }
 
@@ -171,12 +208,31 @@ pub struct MoeTap {
     pub output: Vec<f32>,
 }
 
+/// Time of a window of 1 to 8 tokens, next to a single token's (`drafts` prints them in ms).
+const COST: [f32; WINDOW] = [1.0, 1.49, 1.52, 1.59, 1.96, 2.08, 2.12, 2.14];
+/// The same with the experts on three cards.
+const COST_SPLIT: [f32; WINDOW] = [1.0, 1.37, 1.39, 1.39, 1.73, 1.86, 1.88, 1.88];
+/// Tokens the engine writes in the time of a single token's pass, about: what a longer window must beat.
+const RATE: f32 = 1.6;
+/// The DFlash drafter is surer than it is right: of drafts it gives a chance p together, p^OVERSURE stand.
+const OVERSURE: f32 = 1.6;
+
+/// Where drafts come from: the draft layer, the text so far, the DFlash drafter.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum By {
+    #[default]
+    Layer,
+    Copied,
+    Block,
+}
+
 /// Drafts for a window.
 #[derive(Default)]
 pub struct Guess {
     pub tokens: Vec<i32>,
-    /// they are the text found by lookup
-    pub copied: bool,
+    pub by: By,
+    /// the chance each draft was given
+    pub shares: Vec<f32>,
 }
 
 /// A copy of the recurrent state after `pos` tokens, on the cards. K/V needs none: it is stored by position.
@@ -199,7 +255,14 @@ pub struct Engine {
     pub draft_gain: f32,
     /// The most tokens copied into a window from an earlier place in the context (0: never).
     pub lookup: usize,
+    /// run the DFlash drafter where the draft layer gives its first draft at least this chance
+    pub block_from: f32,
+    /// tokens before this position are not shown to the DFlash drafter: it would not see them any more when it is used
+    tap_from: usize,
     cards: Vec<Card>,
+    /// windows of at least this many tokens run their experts on all cards
+    pub split_from: usize,
+    exchange: Option<Exchange>,
     tables: Tables,
     /// the tokens the caches hold
     tokens: Vec<i32>,
@@ -220,6 +283,9 @@ pub struct Options {
     pub draft_min: f32,
     pub draft_gain: f32,
     pub lookup: usize,
+    pub block_from: f32,
+    /// 0: the experts stay with their layers
+    pub split_from: usize,
 }
 
 /// What `Engine::step` should bring back.
@@ -236,23 +302,28 @@ fn ctx_bytes(attn: usize) -> usize {
 }
 
 impl Engine {
-    pub fn load(g: &Gguf, gpus: Vec<Gpu>, opt: &Options) -> Result<Self> {
+    pub fn load(g: &Gguf, df: Option<&Gguf>, gpus: Vec<Gpu>, opt: &Options) -> Result<Self> {
         let cfg = Config::read(g)?;
         ensure!(opt.chunk >= 16 && opt.chunk % 16 == 0 && opt.chunk <= 2048, "the chunk must be a multiple of 16, 16 to 2048");
         // the table and the weights load side by side
         let (tables, loaded) = std::thread::scope(|s| {
             let t = s.spawn(|| Tables::load(g, &cfg, opt.engram_in_ram));
-            let l = model::load(g, &cfg, gpus, opt.drafts > 0 && cfg.mtp);
+            let l = model::load(g, &cfg, gpus, opt.drafts > 0 && cfg.mtp, df, opt.split_from > 0);
             (t.join().expect("the engram loader panicked"), l)
         });
         let (tables, loaded) = (tables?, loaded?);
         let max_ctx = Self::choose_ctx(&cfg, &loaded, opt)?;
         let n = loaded.len();
-        let cards = loaded.into_iter().enumerate().map(|(i, l)| Card::new(l, &cfg, i == 0, max_ctx, opt.chunk)).collect::<Result<Vec<_>>>()?;
+        let exchange = if loaded.iter().all(|l| !l.shares.is_empty()) {
+            Some(Exchange { boxes: Pinned::coherent((n + 1) * BOX)?, flags: Pinned::coherent((n + 1) * FLAG)?, bad: Pinned::coherent(1)?, seq: Cell::new(0) })
+        } else {
+            None
+        };
+        let cards = loaded.into_iter().enumerate().map(|(i, l)| Card::new(l, &cfg, i == 0, max_ctx, opt.chunk, &tables)).collect::<Result<Vec<_>>>()?;
         for c in &cards {
             c.gpu.sync()?;
         }
-        let mut e = Engine { cfg, max_ctx, chunk: opt.chunk, drafts: opt.drafts, draft_min: opt.draft_min, draft_gain: opt.draft_gain, lookup: opt.lookup, cards, tables, tokens: vec![], flip: 0, tail: Tail::default(), seq: 0, snaps: vec![], clock: 0 };
+        let mut e = Engine { cfg, max_ctx, chunk: opt.chunk, drafts: opt.drafts, draft_min: opt.draft_min, draft_gain: opt.draft_gain, lookup: opt.lookup, block_from: opt.block_from, tap_from: 0, split_from: opt.split_from, exchange, cards, tables, tokens: vec![], flip: 0, tail: Tail::default(), seq: 0, snaps: vec![], clock: 0 };
         for _ in 0..opt.snapshots {
             match e.new_snapshot() {
                 Ok(s) => e.snaps.push(s),
@@ -267,7 +338,7 @@ impl Engine {
         for c in cards {
             let attn = c.layers.iter().filter(|l| cfg.attn[l.index]).count() + c.mtp.is_some() as usize;
             // activations: ~210 KiB a chunk token; snapshots: ~2.2 MiB a layer
-            let fixed = opt.chunk * ((230 << 10) + if c.mtp.is_some() { 76 << 10 } else { 0 }) + (opt.snapshots * c.layers.len() * 9 / 4 + 512) * (1 << 20);
+            let fixed = opt.chunk * ((230 << 10) + if c.mtp.is_some() { 76 << 10 } else { 0 } + if c.taps.is_some() { 100 << 10 } else { 0 }) + (opt.snapshots * c.layers.len() * 9 / 4 + 512) * (1 << 20);
             let free = c.gpu.mem()?.0.saturating_sub(fixed);
             // the index scores take a quarter float a position for every chunk token
             most = most.min(free / (ctx_bytes(attn) + opt.chunk));
@@ -288,13 +359,20 @@ impl Engine {
         self.tokens.len()
     }
     pub fn reset(&mut self) -> Result<()> {
+        if let Some(x) = &mut self.exchange {
+            x.bad[0] = 0;
+        }
         self.tokens.clear();
+        self.tap_from = 0;
         self.flip = 0;
         self.tail = Tail::default();
         for c in &mut self.cards {
             c.gpu.bind()?;
             if let Some(m) = &mut c.mtp {
                 m.upto = 0;
+            }
+            if let Some(d) = &mut c.dflash {
+                d.reset();
             }
             for b in c.state() {
                 c.gpu.zero(b)?;
@@ -306,6 +384,7 @@ impl Engine {
     /// Reads `toks` without producing logits. `progress(done)` after each chunk is handed out; false stops.
     pub fn read(&mut self, toks: &[i32], mut progress: impl FnMut(usize) -> bool) -> Result<bool> {
         let mut done = 0;
+        self.tap_from = (self.tokens.len() + toks.len()).saturating_sub(dflash::SEEN + WINDOW);
         for part in toks.chunks(self.chunk) {
             if part.len() >= 4 {
                 self.run(part, 16, Want::Nothing)?;
@@ -332,7 +411,11 @@ impl Engine {
     pub fn window(&mut self, toks: &[i32], want: Want) -> Result<()> {
         ensure!((1..=WINDOW).contains(&toks.len()) && want != Want::Nothing, "a window holds 1 to {WINDOW} tokens");
         self.run(toks, width(toks.len()), want)?;
-        self.sync()
+        self.sync()?;
+        if let Some(x) = &self.exchange {
+            ensure!(unsafe { std::ptr::read_volatile(&x.bad[0]) } == 0, "a card did not answer another");
+        }
+        Ok(())
     }
     /// After a window: its first `n` tokens stay, the others never were.
     pub fn keep(&mut self, n: usize) -> Result<()> {
@@ -346,6 +429,40 @@ impl Engine {
             launch!(c.gpu, "take_row", (D / 64, 1), 64; &c.sc.res, width, n - 1, &m.h0)?;
         }
         Ok(())
+    }
+    /// Guesses up to `room` tokens after `next`, the token after those the caches hold, with all there is: the draft layer, the
+    /// text so far and the DFlash drafter. The rule was chosen by replaying others over `draft-log`s.
+    pub fn guess(&mut self, next: i32, room: usize) -> Result<Guess> {
+        let found = self.look_up(next, self.lookup.min(room)).to_vec();
+        let ready = self.dflash().is_some_and(|d| d.from(self.tokens.len()).is_some());
+        if !ready || self.drafts == 0 {
+            return self.draft(next, self.drafts.min(room), self.draft_min, self.draft_gain, &found);
+        }
+        // The layer's first draft is the surer one and cheap. Where it is in doubt, a window does not pay.
+        let g = self.draft(next, room.min(1), 0.0, 0.0, &found)?;
+        let (Some(first), Some(sure)) = (g.tokens.first().copied(), g.shares.first().copied()) else { return Ok(g) };
+        if sure < self.block_from || !self.block(next)? {
+            return Ok(Guess::default());
+        }
+        let mut d = self.block_drafts(next, room);
+        if d[0].0 != first && sure >= d[0].1 {
+            d = vec![(first, sure)];
+        }
+        d[0].1 = d[0].1.max(sure);
+        // as many as bring the most tokens for the time a window takes
+        let cost = if self.exchange.is_some() { &COST_SPLIT } else { &COST };
+        let (mut chance, mut tokens, mut best, mut n) = (1.0, 0.0, 0.0, 0);
+        for (i, c) in d.iter().enumerate() {
+            chance *= c.1;
+            tokens += chance.powf(OVERSURE);
+            let v = tokens - RATE * (cost[i + 1] - cost[0]);
+            if v > best {
+                (best, n) = (v, i + 1);
+            }
+        }
+        d.truncate(n);
+        let (tokens, shares) = d.into_iter().unzip();
+        Ok(Guess { tokens, by: By::Block, shares })
     }
     /// Guesses what follows `next`, the token after those the caches hold, with the draft layer: up to `max` tokens,
     /// as long as the chance that all of them are right stays at least `min`. None when a window with them is not
@@ -366,13 +483,13 @@ impl Engine {
         let mut toks: Vec<i32> = self.tokens[len - back..].to_vec();
         toks.push(next);
         let (mut pos, mut from) = (len - back, if back > 0 { (self.tail.width, 0) } else { (1, -1) });
-        let (mut out, mut chance, mut expected) = (vec![], 1.0, 1.0);
+        let (mut out, mut shares, mut chance, mut expected) = (vec![], vec![], 1.0, 1.0);
         loop {
             let (t, tb) = (toks.len(), if toks.len() == 1 { 1 } else { width(toks.len()) });
             m.put(&c.gpu, t, |i, o| self.tables.embed(toks[i], o))?;
             let p = Pass { g: &c.gpu, sc: &c.sc, t, tb, tbs: 1, pos };
             p.mtp_in(m, from)?;
-            p.layer(&m.w.layer, &m.cache, 2, None, 0, Tail::default())?;
+            p.layer(&m.w.layer, &m.cache, 2, None, 0, Tail::default(), None, None)?;
             p.combine(&m.w.hc, 1)?;
             p.hc(&m.w.hc)?;
             p.mm_rows(&h.out, DRAFT_GROUPS.min(h.out.groups), p.sc.mixed.ptr, m.logits.ptr)?;
@@ -381,7 +498,7 @@ impl Engine {
             m.upto = m.upto.max(len + 1);
             chance *= f32::from_bits(m.h_best[1] as u32);
             if out.is_empty() && also.first() == Some(&m.h_best[0]) {
-                return Ok(Guess { tokens: also.to_vec(), copied: true });
+                return Ok(Guess { tokens: also.to_vec(), by: By::Copied, shares: vec![] });
             }
             // even if every further draft were certain, could it still reach `gain`?
             if expected + chance * ((max - out.len()) as f32) < gain {
@@ -390,13 +507,56 @@ impl Engine {
             if chance >= min {
                 expected += chance;
                 out.push(m.h_best[0]);
+                shares.push(f32::from_bits(m.h_best[1] as u32));
             }
             if chance < min || out.len() >= max {
-                return Ok(Guess { tokens: if expected < gain { vec![] } else { out }, copied: false });
+                return Ok(if expected < gain { Guess::default() } else { Guess { tokens: out, by: By::Layer, shares } });
             }
             (pos, from) = (pos + t, (tb, t as i32 - 1));
             toks = vec![out[out.len() - 1]];
         }
+    }
+    /// Runs the DFlash drafter for `next`, the token after those the caches hold. False when it cannot: it is not loaded, or it
+    /// has not seen the text so far.
+    pub fn block(&mut self, next: i32) -> Result<bool> {
+        let pos = self.tokens.len();
+        let c = self.cards.last_mut().unwrap();
+        let (Some(d), Some((h, _))) = (&mut c.dflash, &c.head) else { return Ok(false) };
+        c.gpu.bind()?;
+        let p = Pass { g: &c.gpu, sc: &c.sc, t: dflash::BLOCK, tb: dflash::BLOCK, tbs: 1, pos };
+        d.block(&p, &h.out, DRAFT_GROUPS.min(h.out.groups), |e| self.tables.embed(next, e))
+    }
+    /// After `block`: up to `max` drafts after `next`, each with the chance the drafter gives it.
+    pub fn block_drafts(&self, next: i32, max: usize) -> Vec<(i32, f32)> {
+        let Some(d) = self.dflash() else { return vec![] };
+        (0..max.min(dflash::BLOCK - 1)).scan(next, |before, j| {
+            let c = d.choice(j, *before);
+            *before = c.0;
+            Some(c)
+        }).collect()
+    }
+    pub fn dflash(&self) -> Option<&Dflash> {
+        self.cards.last().unwrap().dflash.as_ref()
+    }
+    pub fn last_gpu(&self) -> &Gpu {
+        &self.cards.last().unwrap().gpu
+    }
+    pub fn embedding(&self, t: i32) -> Vec<f32> {
+        let mut v = vec![0.0; N];
+        self.tables.embed(t, &mut v);
+        v
+    }
+    /// For checks: each card's tapped rows of the last call and the sum up to it, as floats in the kernels' layout.
+    pub fn taps(&self, tokens: usize) -> Result<Vec<(usize, Vec<f32>, Vec<f32>)>> {
+        let n = width(tokens);
+        self.cards.iter().filter_map(|c| c.taps.as_ref().map(|m| (c, m))).map(|(c, m)| {
+            let (mut x, mut sum) = (vec![0.0; m.w.layers.len() * N * n], vec![0.0; N * n]);
+            c.gpu.bind()?;
+            c.gpu.get(&mut x, m.x.ptr)?;
+            c.gpu.get(&mut sum, m.feat.ptr)?;
+            c.gpu.sync()?;
+            Ok((m.w.layers.len(), x, sum))
+        }).collect()
     }
     /// The likeliest token after the i-th of the last call's tokens (`Want::Best` or `Want::Logits`).
     pub fn best(&self, i: usize) -> i32 {
@@ -449,10 +609,14 @@ impl Engine {
         if let Some(b) = toks.iter().find(|x| **x < 0 || **x as usize >= self.cfg.vocab) {
             bail!("token {b} is outside the vocabulary");
         }
+        if let Some(d) = &mut self.cards.last_mut().unwrap().dflash {
+            d.back_to(pos);
+        }
         self.tokens.extend_from_slice(toks);
         let (slot, feed) = (self.seq % INBOX, self.seq % FEED);
         self.seq += 1;
         let bytes = t.next_multiple_of(tb) * D * F;
+        let tapped = pos + t > self.tap_from;
         for i in 0..self.cards.len() {
             let (before, rest) = self.cards.split_at_mut(i);
             let (c, next) = rest.split_first_mut().unwrap();
@@ -469,10 +633,27 @@ impl Engine {
                 let b = c.inbox.as_ref().unwrap();
                 c.gpu.after(&before[i - 1].sent[slot])?;
                 c.gpu.copy(c.sc.res.ptr, b.buf[slot].ptr, bytes)?;
+                if let (true, Some(f), Some(m)) = (tapped, &b.feat, &c.taps) {
+                    c.gpu.copy(m.feat.ptr, f[slot].ptr, bytes / model::HC)?;
+                }
                 c.gpu.record(&b.taken[slot])?;
                 2
             };
-            c.forward(t, tb, pos, mode, self.flip, self.tail, want)?;
+            let team = match &self.exchange {
+                Some(x) if (tb == 4 || tb == 8) && t >= self.split_from => {
+                    let others = before.iter().enumerate().chain(next.iter().enumerate().map(|(k, c)| (i + 1 + k, c))).collect();
+                    Some(Team { x, cards: i + 1 + next.len(), home: i, others })
+                }
+                _ => None,
+            };
+            c.forward(t, tb, pos, mode, self.flip, self.tail, want, tapped, team.as_ref())?;
+            if let (true, Some(m)) = (tapped, &c.taps) {
+                let p = Pass { g: &c.gpu, sc: &c.sc, t, tb, tbs: t.div_ceil(tb), pos };
+                p.tap_sum(m)?;
+                if let Some(d) = &mut c.dflash {
+                    d.take(&p, &m.feat)?;
+                }
+            }
             if (tb == 1 || tb == 16) && let Some(m) = &mut c.mtp {
                 // its cache follows the model's, except where `draft` has been already
                 let p = Pass { g: &c.gpu, sc: &c.sc, t, tb, tbs: t.div_ceil(tb), pos };
@@ -488,6 +669,9 @@ impl Engine {
                 let b = n.inbox.as_ref().unwrap();
                 c.gpu.after(&b.taken[slot])?; // the next card has taken this slot's last chunk
                 c.gpu.copy(b.buf[slot].ptr, c.sc.res.ptr, bytes)?;
+                if let (true, Some(f), Some(m)) = (tapped, &b.feat, &c.taps) {
+                    c.gpu.copy(f[slot].ptr, m.feat.ptr, bytes / model::HC)?;
+                }
                 c.gpu.record(&c.sent[slot])?;
             }
         }
@@ -578,8 +762,8 @@ impl Engine {
 }
 
 impl Card {
-    fn new(l: Loaded, cfg: &Config, first: bool, ctx: usize, chunk: usize) -> Result<Self> {
-        let Loaded { gpu, layers, head, mtp } = l;
+    fn new(l: Loaded, cfg: &Config, first: bool, ctx: usize, chunk: usize, tables: &Tables) -> Result<Self> {
+        let Loaded { gpu, layers, head, mtp, taps, dflash, shares } = l;
         let g = &gpu;
         let f = |per_token: usize| g.alloc(chunk * per_token * F);
         let cache = |attn: bool| -> Result<Cache> {
@@ -661,7 +845,7 @@ impl Card {
         let inbox = if first {
             None
         } else {
-            Some(Inbox { buf: [f(D)?, f(D)?], taken: [g.event()?, g.event()?] })
+            Some(Inbox { buf: [f(D)?, f(D)?], feat: if taps.as_ref().is_some_and(|t| t.before) { Some([f(N)?, f(N)?]) } else { None }, taken: [g.event()?, g.event()?] })
         };
         let head = match head {
             Some(h) => {
@@ -673,7 +857,19 @@ impl Card {
             None => None,
         };
         let sent = [g.event()?, g.event()?];
-        Ok(Card { gpu, layers, caches, sc, ple, inbox, sent, head, mtp, tap: RefCell::new(None) })
+        let taps = match taps {
+            Some(w) => Some(TapMem { x: f(w.layers.len().max(1) * N)?, feat: f(N)?, own: f(N)?, w }),
+            None => None,
+        };
+        let dflash = match dflash {
+            Some(w) => {
+                let mut mask = vec![0.0; N];
+                tables.embed(w.mask, &mut mask);
+                Some(Dflash::new(g, w, chunk, &mask, DRAFT_GROUPS * 64)?)
+            }
+            None => None,
+        };
+        Ok(Card { gpu, layers, caches, sc, ple, inbox, sent, head, mtp, taps, dflash, shares, tap: RefCell::new(None) })
     }
     /// The recurrent state the next call reads.
     fn live(&self, flip: usize) -> Vec<&Buf> {
@@ -694,10 +890,13 @@ impl Card {
 
     /// This card's layers over T tokens. `mode`: how the residual starts (0: from the embeddings in `y`, 2: it is there).
     #[allow(clippy::too_many_arguments)]
-    fn forward(&self, t: usize, tb: usize, pos: usize, mut mode: i32, flip: usize, tail: Tail, want: Want) -> Result<()> {
+    fn forward(&self, t: usize, tb: usize, pos: usize, mut mode: i32, flip: usize, tail: Tail, want: Want, tapped: bool, team: Option<&Team>) -> Result<()> {
+        let taps = self.taps.as_ref().filter(|_| tapped);
         let p = Pass { g: &self.gpu, sc: &self.sc, t, tb, tbs: t.div_ceil(tb), pos };
         for (l, cache) in self.layers.iter().zip(&self.caches) {
-            p.layer(l, cache, mode, self.ple.as_ref(), flip, tail)?;
+            let tap = taps.and_then(|m| Some((m, m.w.layers.iter().position(|i| *i == l.index)?)));
+            let team = team.filter(|_| self.tap.borrow().is_none());
+            p.layer(l, cache, mode, self.ple.as_ref(), flip, tail, tap, team)?;
             mode = 1;
             if let Some(tap) = self.tap.borrow_mut().as_mut() {
                 p.record_moe(l.index, &l.moe, tap)?;
@@ -761,21 +960,22 @@ impl Buf {
 }
 
 /// One call's shape, and the launches of each part of a layer.
-struct Pass<'a> {
-    g: &'a Gpu,
+pub struct Pass<'a> {
+    pub g: &'a Gpu,
     sc: &'a Scratch,
-    t: usize,
-    tb: usize,
-    tbs: usize,
-    pos: usize,
+    pub t: usize,
+    pub tb: usize,
+    pub tbs: usize,
+    pub pos: usize,
 }
 
 impl Pass<'_> {
-    fn k(&self, name: &str) -> String {
+    pub fn k(&self, name: &str) -> String {
         format!("{name}_{}", self.tb)
     }
+    #[allow(clippy::too_many_arguments)]
     /// One layer: the mixer, then the experts. `mode` as in `Card::forward`. The result is still to be combined.
-    fn layer(&self, l: &Layer, cache: &Cache, mut mode: i32, ple: Option<&PleMem>, flip: usize, tail: Tail) -> Result<()> {
+    fn layer(&self, l: &Layer, cache: &Cache, mut mode: i32, ple: Option<&PleMem>, flip: usize, tail: Tail, tap: Option<(&TapMem, usize)>, team: Option<&Team>) -> Result<()> {
         if let Some(w) = &l.ple {
             self.combine(&l.hc_mix, mode)?;
             self.ple(w, ple.expect("the engram layer's card has its memory"), flip, tail)?;
@@ -783,6 +983,9 @@ impl Pass<'_> {
         }
         self.combine(&l.hc_mix, mode)?;
         self.hc(&l.hc_mix)?;
+        if let Some((m, k)) = tap {
+            launch!(self.g, "df_tap", (32, self.tbs), 64; &self.sc.mixed, &m.x, self.tb, m.w.layers.len(), k)?;
+        }
         match (&l.mixer, cache) {
             (Mixer::Gdn(w), Cache::Gdn { s, conv, inp }) => self.gdn(w, s, conv, inp, flip, tail)?,
             (Mixer::Attn(w), Cache::Attn { k, v, idx_raw, idx_pool }) => self.attn(w, k, v, idx_raw, idx_pool)?,
@@ -790,14 +993,14 @@ impl Pass<'_> {
         }
         self.combine(&l.hc_ffn, 1)?;
         self.hc(&l.hc_ffn)?;
-        if self.tb == 16 { self.moe_many(&l.moe) } else { self.moe_few(&l.moe) }
+        if self.tb == 16 { self.moe_many(&l.moe) } else { self.moe_few(&l.moe, l.index, team) }
     }
     /// y = m . x over the pass's tokens, the columns in `segs` separate products.
-    fn mm(&self, m: &Mat, segs: usize, x: u64, y: u64) -> Result<()> {
+    pub fn mm(&self, m: &Mat, segs: usize, x: u64, y: u64) -> Result<()> {
         self.mm_of(m, m.groups, segs, self.tbs, x, y)
     }
     /// `mm` with only the matrix's first `groups` * 64 rows.
-    fn mm_rows(&self, m: &Mat, groups: usize, x: u64, y: u64) -> Result<()> {
+    pub fn mm_rows(&self, m: &Mat, groups: usize, x: u64, y: u64) -> Result<()> {
         self.mm_of(m, groups, 1, self.tbs, x, y)
     }
     fn mm_of(&self, m: &Mat, groups: usize, segs: usize, tbs: usize, x: u64, y: u64) -> Result<()> {
@@ -833,6 +1036,15 @@ impl Pass<'_> {
         let part = best.ptr + 256;
         launch!(self.g, &self.k("argmax"), (256, 1), 64; v, n, share, part)?;
         launch!(self.g, "argmax_all", (self.t, 1), 64; part, share, best)
+    }
+    /// This card's taps through their part of `fc`, added to what came from the cards before.
+    fn tap_sum(&self, m: &TapMem) -> Result<()> {
+        let Some(fc) = &m.w.fc else { return Ok(()) };
+        if !m.w.before {
+            return self.mm(fc, 1, m.x.ptr, m.feat.ptr);
+        }
+        self.mm(fc, 1, m.x.ptr, m.own.ptr)?;
+        launch!(self.g, "df_add", (self.tbs * self.tb * N / 1024, 1), 256; &m.feat, &m.own)
     }
     /// 1 when the pass's tokens may be taken back.
     fn spec(&self) -> i32 {
@@ -907,13 +1119,34 @@ impl Pass<'_> {
         }
         Ok(())
     }
-    fn moe_few(&self, w: &Moe) -> Result<()> {
+    /// On all cards with `team`.
+    fn moe_few(&self, w: &Moe, layer: usize, team: Option<&Team>) -> Result<()> {
         let (s, t, tb) = (self.sc, self.t, self.tb);
         self.route(w)?;
         let sh_up = w.sh_gu.buf.ptr + w.sh_up_off;
         if tb > 1 {
             let (gu, down) = (format!("moe_guw_{}_{}", w.gate.ty, w.sh_gu.ty), format!("moe_downw_{}_{}", w.down.ty, w.sh_down.ty));
             let jobs = 8 * t + t.div_ceil(4);
+            if let Some(m) = team {
+                let (x, p) = (m.x, m.cards);
+                let seq = x.seq.get().wrapping_add(1);
+                x.seq.set(seq);
+                let (boxes, flags, bad) = (x.boxes.as_ptr() as u64, x.flags.as_ptr() as u64, x.bad.as_ptr() as u64);
+                let of = |c: usize| (boxes + ((c + 1) * BOX * F) as u64, flags + ((c + 1) * FLAG * F) as u64);
+                launch!(self.g, "share_post", (t, 1), 256; &s.rows4, &s.sel, &s.wsel, p, m.home, boxes, flags, seq)?;
+                for (k, c) in &m.others {
+                    let (g, s, e) = (&c.gpu, &c.sc, c.shares[layer].as_ref().context("a card lacks its share of the experts")?);
+                    g.bind()?;
+                    launch!(g, "share_take", (t, 1), 256; boxes, flags, seq, bad, p, *k, &s.sel, &s.wsel, &s.rows4)?;
+                    launch!(g, &gu, (8 * t * 8, 1), 512; &e.gate.buf, &e.up.buf, 0u64, 0u64, &s.sel, &s.rows4, &s.moe_h, t)?;
+                    launch!(g, &down, (32, 8 * t), 128; &e.down.buf, 0u64, &s.sel, &s.moe_h, &s.jy, t)?;
+                    launch!(g, "share_answer", (t, 1), 512; &s.jy, &s.sel, &s.wsel, of(*k).0, of(*k).1, seq)?;
+                }
+                self.g.bind()?;
+                launch!(self.g, &gu, (jobs * 8, 1), 512; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, sh_up, &s.sel, &s.rows4, &s.moe_h, t)?;
+                launch!(self.g, &down, (32, jobs), 128; &w.down.buf, &w.sh_down.buf, &s.sel, &s.moe_h, &s.jy, t)?;
+                return launch!(self.g, "share_all", (t, 1), 512; &s.jy, &s.sel, &s.wsel, tb, p, m.home, boxes, BOX, flags, FLAG, seq, bad, &s.y);
+            }
             launch!(self.g, &gu, (jobs * 8, 1), 512; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, sh_up, &s.sel, &s.rows4, &s.moe_h, t)?;
             launch!(self.g, &down, (32, jobs), 128; &w.down.buf, &w.sh_down.buf, &s.sel, &s.moe_h, &s.jy, t)?;
             return launch!(self.g, "moe_sumw", (32, t), 64; &s.jy, &s.wsel, &s.y, tb);

@@ -56,9 +56,9 @@ pub struct Stats {
     pub write_s: f64,
     /// the answer's tokens, its end mark included
     pub tokens: Vec<i32>,
-    /// drafts that were tried, and those that stood, by their place in the window: the draft layer's, then copied ones
-    pub tried: [[usize; WINDOW - 1]; 2],
-    pub stood: [[usize; WINDOW - 1]; 2],
+    /// drafts that were tried, and those that stood, by their place in the window: the draft layer's, copied ones, the DFlash drafter's
+    pub tried: [[usize; WINDOW - 1]; 3],
+    pub stood: [[usize; WINDOW - 1]; 3],
     pub runs: usize,
 }
 /// `emit` gets the text as it appears; false stops. `stop`: texts that end the answer and are not part of it.
@@ -130,9 +130,8 @@ pub fn generate(e: &mut Engine, tok: &Tokenizer, prompt: &[i32], max: usize, par
         if st.generated < max {
             (window, at) = (vec![t], 0);
             let room = (max - st.generated - 1).min(e.max_ctx - e.len() - 1);
-            let found = e.look_up(t, e.lookup.min(room)).to_vec();
-            let g = e.draft(t, e.drafts.min(room), e.draft_min, e.draft_gain, &found)?;
-            source = g.copied as usize;
+            let g = e.guess(t, room)?;
+            source = g.by as usize;
             window.extend(g.tokens);
             if window.len() > 1 { e.window(&window, want)? } else { e.step(t, want)? }
             st.runs += 1;

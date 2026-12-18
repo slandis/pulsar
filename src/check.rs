@@ -2,8 +2,10 @@
 use crate::engine::{Engine, Want};
 use crate::gguf::{Gguf, Ty};
 use crate::hip::Gpu;
+use crate::model::N;
 use crate::{launch, pack};
 use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -363,6 +365,157 @@ pub fn windows(e: &mut Engine, text: &[i32], start: usize, n: usize) -> Result<(
     Ok(())
 }
 
+/// The DFlash drafter's block in plain f64 arithmetic from its GGUF, against what the cards computed: the sum over the taps,
+/// the context's keys and values, the block's rows and its candidates. After `start` tokens of `text` and a window.
+pub fn dflash(e: &mut Engine, g: &Gguf, text: &[i32], start: usize) -> Result<()> {
+    use crate::dflash::{BLOCK, LAYERS, RING, SEEN};
+    const W: usize = 3; // tokens of the window
+    let w = |name: String| -> Result<Vec<f32>> { Ok(pack::floats(&g.tensor(&name)?)) };
+    // rows x [r][cols] through a matrix [rows][cols]
+    let mul = |x: &[Vec<f64>], m: &[f32]| -> Vec<Vec<f64>> {
+        x.iter().map(|x| m.par_chunks(x.len()).map(|r| r.iter().zip(x).map(|(a, b)| *a as f64 * b).sum()).collect()).collect()
+    };
+    let rms = |x: &[f64], n: &[f32]| -> Vec<f64> {
+        let r = 1.0 / (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64 + 1e-6).sqrt();
+        x.iter().zip(n).map(|(v, n)| v * r * *n as f64).collect()
+    };
+    let rope = |x: &[f64], pos: usize| -> Vec<f64> {
+        (0..128).map(|i| {
+            let (s, c) = (pos as f64 * 1e7f64.powf(-((i & 63) as f64) / 64.0)).sin_cos();
+            let (a, b) = (x[i & 63], x[(i & 63) + 64]);
+            if i < 64 { a * c - b * s } else { a * s + b * c }
+        }).collect()
+    };
+    let conv = |y: &[Vec<f64>], d: &[Vec<f64>], base: &[f32], side: usize| -> Vec<Vec<f64>> {
+        let wt = |t: usize, tap: usize, c: usize| d[t][side * 256 + tap * 128 + c / 16] + base[(side * 2 + tap) * N + c] as f64;
+        (0..y.len()).map(|t| (0..N).map(|c| wt(t, 0, c) * y[t][c] + if t > 0 { wt(t, 1, c) * y[t - 1][c] } else { 0.0 }).collect()).collect()
+    };
+    // the largest difference, as a share of the largest value
+    let off = |a: &[Vec<f64>], b: &[Vec<f64>]| {
+        let (mut d, mut m) = (0f64, 0f64);
+        a.iter().flatten().zip(b.iter().flatten()).for_each(|(a, b)| (d, m) = (d.max((a - b).abs()), m.max(b.abs())));
+        d / m
+    };
+    e.reset()?;
+    e.read(&text[..start], |_| true)?;
+    e.window(&text[start..start + W], Want::Best)?;
+    e.keep(W - 1)?; // the last one is taken back: the block writes over it
+    let (p, next) = (start + W - 1, text[start + W - 1]);
+    ensure!(e.len() == p, "the engine holds {} tokens, not {p}", e.len());
+    // the taps, per card, and their sum
+    let taps = e.taps(W)?;
+    let fc = w("fc.weight".into())?;
+    let cols = |v: &[f32], n: usize, t: usize| (0..n).map(|c| v[c * 4 + t] as f64).collect::<Vec<_>>();
+    let tapped: Vec<Vec<f64>> = (0..W - 1).map(|t| taps.iter().flat_map(|(n, x, _)| cols(x, n * N, t)).collect()).collect();
+    ensure!(tapped[0].len() == 5 * N, "{} tapped values", tapped[0].len());
+    let sum = mul(&tapped, &fc);
+    let got: Vec<Vec<f64>> = (0..W - 1).map(|t| cols(&taps.last().unwrap().2, N, t)).collect();
+    let mut worst = vec![("the sum over the taps", off(&got, &sum))];
+    ensure!(e.block(next)?, "the drafter did not run");
+    // the rings
+    let d = e.dflash().unwrap();
+    let gpu = e.last_gpu();
+    gpu.bind()?;
+    let (mut kr, mut vr) = (vec![0u16; LAYERS * RING * 256], vec![0u16; LAYERS * RING * 256]);
+    let mut hid = vec![0f32; N * BLOCK];
+    let groups = d.logits.bytes / 4 / BLOCK;
+    let mut logits = vec![0f32; groups * BLOCK];
+    gpu.get(&mut kr, d.k.ptr)?;
+    gpu.get(&mut vr, d.v.ptr)?;
+    gpu.get(&mut hid, d.hid.ptr)?;
+    gpu.get(&mut logits, d.logits.ptr)?;
+    gpu.sync()?;
+    let ring = |r: &[u16], l: usize, pos: usize, h: usize| -> Vec<f64> {
+        r[((l * RING + pos % RING) * 2 + h) * 128..][..128].iter().map(|v| half::f16::from_bits(*v).to_f64()).collect()
+    };
+    let norm = w("enc.output_norm.weight".into())?;
+    let xin: Vec<Vec<f64>> = sum.iter().map(|x| rms(x, &norm)).collect();
+    let (mut dk, mut dv) = (0f64, 0f64);
+    let mut x: Vec<Vec<f64>> = (0..BLOCK).map(|t| e.embedding(if t == 0 { next } else { d.w.mask }).iter().map(|v| *v as f64).collect()).collect();
+    let silu = |v: f64| v / (1.0 + (-v).exp());
+    for l in 0..LAYERS {
+        let b = |s: &str| w(format!("blk.{l}.{s}"));
+        let (kn, qn) = (b("attn_k_norm.weight")?, b("attn_q_norm.weight")?);
+        let (k, v) = (b("attn_k.weight")?, b("attn_v.weight")?);
+        let heads = |y: &[f64], pos: usize| (0..2).map(|h| rope(&rms(&y[h * 128..][..128], &kn), pos)).collect::<Vec<_>>();
+        for (t, (yk, yv)) in mul(&xin, &k).iter().zip(&mul(&xin, &v)).enumerate() {
+            for (h, want) in heads(yk, start + t).iter().enumerate() {
+                dk = dk.max(off(&[ring(&kr, l, start + t, h)], std::slice::from_ref(want)));
+                dv = dv.max(off(&[ring(&vr, l, start + t, h)], &[yv[h * 128..][..128].to_vec()]));
+            }
+        }
+        // the block
+        let (base, n1) = (b("attn_conv_base")?, b("attn_norm.weight")?);
+        let xn: Vec<_> = x.iter().map(|x| rms(x, &n1)).collect();
+        let dy = mul(&xn, &b("attn_conv_proj.weight")?);
+        let c = conv(&xn, &dy, &base, 0);
+        let (q, bk, bv) = (mul(&c, &b("attn_q.weight")?), mul(&c, &k), mul(&c, &v));
+        let bk: Vec<_> = bk.iter().enumerate().map(|(t, y)| heads(y, p + t)).collect();
+        let ao: Vec<Vec<f64>> = (0..BLOCK).into_par_iter().map(|t| {
+            let from = (p + t).saturating_sub(SEEN - 1);
+            (0..16).flat_map(|h| {
+                let (q, g) = (rope(&rms(&q[t][h * 128..][..128], &qn), p + t), h / 8);
+                let keys = (from..p).map(|i| (ring(&kr, l, i, g), ring(&vr, l, i, g))).chain((0..=t).map(|i| (bk[i][g].clone(), bv[i][g * 128..][..128].to_vec())));
+                let kv: Vec<_> = keys.map(|(k, v)| (k.iter().zip(&q).map(|(a, b)| a * b).sum::<f64>() / 128f64.sqrt(), v)).collect();
+                let top = kv.iter().fold(f64::MIN, |m, x| m.max(x.0));
+                let all: f64 = kv.iter().map(|x| (x.0 - top).exp()).sum();
+                let mut o = vec![0.0; 128];
+                kv.iter().for_each(|(s, v)| o.iter_mut().zip(v).for_each(|(o, v)| *o += (s - top).exp() / all * v));
+                o
+            }).collect()
+        }).collect();
+        let add = |x: &mut Vec<Vec<f64>>, o: Vec<Vec<f64>>| x.iter_mut().flatten().zip(o.iter().flatten()).for_each(|(x, o)| *x += o);
+        add(&mut x, conv(&mul(&ao, &b("attn_output.weight")?), &dy, &base, 1));
+        let (base, n2) = (b("ffn_conv_base")?, b("ffn_norm.weight")?);
+        let xn: Vec<_> = x.iter().map(|x| rms(x, &n2)).collect();
+        let dy = mul(&xn, &b("ffn_conv_proj.weight")?);
+        let c = conv(&xn, &dy, &base, 0);
+        let (gt, up) = (mul(&c, &b("ffn_gate.weight")?), mul(&c, &b("ffn_up.weight")?));
+        let h: Vec<Vec<f64>> = gt.iter().zip(&up).map(|(g, u)| g.iter().zip(u).map(|(g, u)| silu(*g) * u).collect()).collect();
+        add(&mut x, conv(&mul(&h, &b("ffn_down.weight")?), &dy, &base, 1));
+    }
+    let on = w("output_norm.weight".into())?;
+    let want: Vec<Vec<f64>> = x[1..].iter().map(|x| rms(x, &on)).collect();
+    let got: Vec<Vec<f64>> = (1..BLOCK).map(|t| (0..N).map(|c| hid[c * BLOCK + t] as f64).collect()).collect();
+    worst.extend([("the window's keys", dk), ("its values", dv), ("the block's rows", off(&got, &want))]);
+    // the candidates: the 16 largest logits of each row
+    for t in 1..BLOCK {
+        let mut i: Vec<usize> = (0..groups).collect();
+        i.sort_by(|a, b| logits[b * BLOCK + t].total_cmp(&logits[a * BLOCK + t]));
+        let v: Vec<f32> = i[..16].iter().map(|i| logits[i * BLOCK + t]).collect();
+        let got = d.candidates(t);
+        ensure!(got.iter().map(|c| c.0).eq(v) && got.iter().all(|c| logits[c.1 as usize * BLOCK + t] == c.0), "row {t}: not the 16 best candidates");
+    }
+    println!("drafter after {p} tokens, largest differences: {}; candidates right", worst.iter().map(|(n, v)| format!("{n} {v:.1e}")).collect::<Vec<_>>().join(", "));
+    ensure!(worst.iter().all(|w| w.1 < 5e-3), "the drafter's kernels do not compute its graph");
+    Ok(())
+}
+
+/// What the drafters propose at every position of greedy answers, none of it used: one JSON object a line, to choose rules from.
+pub fn draft_log(e: &mut Engine, tok: &crate::tokenizer::Tokenizer, t: &crate::chat::Template, n: usize, extra: &[(String, String)]) -> Result<()> {
+    let all = PROMPTS.iter().map(|(a, b)| (a.to_string(), b.to_string())).chain(extra.iter().cloned());
+    for (name, text) in all {
+        let ids = tok.encode(&t.render(tok, &[serde_json::json!({"role": "user", "content": text})], None, Some("off"))?);
+        e.reset()?;
+        e.read(&ids[..ids.len() - 1], |_| true)?;
+        e.step(ids[ids.len() - 1], Want::Best)?;
+        let mut rows = vec![];
+        for _ in 0..n {
+            let next = e.best(0);
+            if tok.eos.contains(&next) {
+                break;
+            }
+            let found = e.look_up(next, crate::engine::WINDOW - 1).to_vec();
+            let g = e.draft(next, 3, 0.0, 0.0, &[])?;
+            let b = if e.block(next)? { e.block_drafts(next, 7) } else { vec![] };
+            rows.push(serde_json::json!({"t": next, "copy": found, "mtp": g.tokens.iter().zip(&g.shares).collect::<Vec<_>>(), "df": b}));
+            e.step(next, Want::Best)?;
+        }
+        println!("{}", serde_json::json!({"name": name, "rows": rows}));
+    }
+    Ok(())
+}
+
 /// An ordinary text for checks and benchmarks (an early README of this project).
 pub const DOC: &str = include_str!("bench_doc.txt");
 
@@ -399,8 +552,22 @@ fn costs(e: &mut Engine, text: &[i32]) -> Result<()> {
         }
         line += &format!(" {:.2}", s * 20.0);
     }
-    println!("{line} ms for 1 to 3 drafts");
+    line += " ms for 1 to 3 drafts";
     crate::hip::report(e.first_gpu(), "drafts", 300);
+    if e.dflash().is_some() {
+        let mut s = 0.0;
+        for _ in 0..50 {
+            e.step(at(i), Want::Best)?;
+            i += 1;
+            let t0 = Instant::now();
+            e.block(at(i))?;
+            e.block_drafts(at(i), 7);
+            s += t0.elapsed().as_secs_f64();
+        }
+        line += &format!("; {:.2} ms for a DFlash block", s * 20.0);
+        crate::hip::report(e.last_gpu(), "a DFlash block", 50);
+    }
+    println!("{line}");
     Ok(())
 }
 
@@ -419,17 +586,17 @@ const PROMPTS: [(&str, &str); 10] = [
 ];
 
 /// Writing speed on real prompts, without drafts and with each rule (`Engine::draft_min`, `draft_gain`, `lookup`).
-pub fn drafts(e: &mut Engine, tok: &crate::tokenizer::Tokenizer, t: &crate::chat::Template, p: &crate::sample::Params, n: usize, rules: &[(f32, f32, usize)]) -> Result<()> {
+pub fn drafts(e: &mut Engine, tok: &crate::tokenizer::Tokenizer, t: &crate::chat::Template, p: &crate::sample::Params, n: usize, rules: &[(f32, f32, usize, f32)]) -> Result<()> {
     let max = e.drafts;
     ensure!(max > 0, "drafts are off");
     costs(e, &tok.encode(DOC))?;
     let mut base = vec![];
     println!("temperature {}; tokens a second (tokens a run; drafts stood / tried by place)", p.temperature);
     for rule in std::iter::once(None).chain(rules.iter().copied().map(Some)) {
-        let (min, gain, lookup) = rule.unwrap_or_default();
-        (e.draft_min, e.draft_gain, e.lookup) = (min, gain, lookup);
+        let (min, gain, lookup, from) = rule.unwrap_or_default();
+        (e.draft_min, e.draft_gain, e.lookup, e.block_from) = (min, gain, lookup, from);
         e.drafts = if rule.is_some() { max } else { 0 };
-        println!("{}", rule.map_or("no drafts".into(), |r| format!("least chance {}, gain {}, lookup {}", r.0, r.1, r.2)));
+        println!("{}", rule.map_or("no drafts".into(), |r| format!("least chance {}, gain {}, lookup {}{}", r.0, r.1, r.2, if e.dflash().is_some() { format!(", DFlash from {}", r.3) } else { String::new() })));
         let (mut tokens, mut secs) = ([0; 2], [0.0; 2]);
         for (i, (name, text)) in PROMPTS.iter().enumerate() {
             let ids = tok.encode(&t.render(tok, &[serde_json::json!({"role": "user", "content": text})], None, Some("off"))?);
@@ -450,7 +617,7 @@ pub fn drafts(e: &mut Engine, tok: &crate::tokenizer::Tokenizer, t: &crate::chat
                     let n = s.tried[k].iter().rposition(|x| *x > 0).map_or(0, |i| i + 1);
                     if n == 0 { String::new() } else { format!("; {name} {:?} / {:?}", &s.stood[k][..n], &s.tried[k][..n]) }
                 };
-                note = format!("({:.2}{}{})", w as f64 / s.runs as f64, show(0, "layer"), show(1, "copied"));
+                note = format!("({:.2}{}{}{})", w as f64 / s.runs as f64, show(0, "layer"), show(1, "copied"), show(2, "DFlash"));
                 if same < s.tokens.len().max(base[i].len()) {
                     note += &format!(" same text for {same} of {} tokens", base[i].len());
                 }

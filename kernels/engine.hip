@@ -717,7 +717,7 @@ INL void moe_down_body(const u32* Dn, const u32* sD, const int* sel, const float
 // A window's T <= 8 tokens often want the same experts (35 different ones among the 64 picks of 8 tokens), so there a
 // weight is read once for up to 4 tokens. Job i < 8 T belongs to pick i (token * 8 + rank) and does the picks of the same
 // expert from i on; it is empty when an earlier job has pick i. Jobs 8 T + j: the shared expert for tokens 4 j to 4 j + 3.
-// at: rows of h, token * 9 + rank (rank 8: the shared expert). Returns how many.
+// Picks below 0 are skipped (share.h). at: rows of h, token * 9 + rank (rank 8: the shared expert). Returns how many.
 INL int moe_job(const int* sel, int i, int T, int (&at)[4]) {
     if (i >= 8 * T) {
         const int t = (i - 8 * T) * 4, n = min(4, T - t);
@@ -726,6 +726,7 @@ INL int moe_job(const int* sel, int i, int T, int (&at)[4]) {
         return n;
     }
     const int l = lane(), mine = K(sel)[i];
+    if (mine < 0) return 0;   // another card's
     unsigned long long m = __ballot(l < 8 * T && sel[l < 8 * T ? l : 0] == mine);
     if (__popcll(m & ((1ull << i) - 1)) & 3) return 0;
     m &= ~0ull << i;
@@ -1102,3 +1103,6 @@ INL void mtp_in_body(const float* e, const float* h, int HTB, int first, const f
     }
 TBS(F)
 #undef F
+
+#include "dflash.h"
+#include "share.h"

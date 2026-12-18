@@ -14,6 +14,7 @@ Needs Rust, `hipcc` and the HIP runtime. rocBLAS is not used.
     vega-moe drafts   -m MODEL_DIR --gpus all            # writing speed on real prompts, with and without drafts
     vega-moe verify   -m MODEL_DIR                       # matrix kernels against a scalar reference, and their speed
     vega-moe compare  -m MODEL_DIR --gpus all REF.json   # greedy token ids against another engine's
+    vega-moe draft-log -m MODEL_DIR --dflash FILE        # every drafter's guesses at every position, to choose rules from
     vega-moe tokenize -m MODEL_DIR < texts.json
 
 `--gpus all` ignores `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES`; without `--gpus` they apply. Other options:
@@ -25,8 +26,13 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
 ## How it works
 
 - Each card holds a contiguous run of layers, chosen so that the fullest card holds as little as possible. While a prompt
-  is read the cards overlap on successive chunks; while text is written they take turns, so more cards add memory and
-  prompt speed but not writing speed.
+  is read the cards overlap on successive chunks; a single token passes through them in turn.
+- With 3 or more cards, a window runs its experts on all of them at once (`kernels/share.h`). Each card also holds its share
+  of the other cards' experts, 4.3 to 4.6 GiB with 3 cards. The layer's card posts the tokens in host memory and raises a
+  flag, the others wait for it in a kernel and post their sums back: about 25 us a round trip for one token, where HIP's
+  copies and events take 45 between two cards. Single tokens are not split: a third of the experts takes over half the
+  time. `--split-from 0` turns this off and saves the memory; it is off by itself where the experts do not fit (2 cards).
+  If a card does not answer, the request fails after about 20 s and the next one starts clean.
 - Weights keep the GGUF's exact values, rearranged so that each lane of a wave owns a row (`src/pack.rs`, `kernels/common.h`).
 - The host picks 16 engram rows a token by hash and sends them to the first card.
 - Drafting: the model's own draft layer (MTP, on the last card) guesses up to 3 tokens ahead, and the model checks them in
@@ -37,6 +43,10 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
 - Copying: when the last 3 or more tokens have occurred before in the conversation, the text that followed them there is a
   second source of guesses. It is used only when the draft layer's first guess agrees with it: 3 tokens, or 7 when 8 or
   more tokens match. `--drafts 0` turns this off too.
+- DFlash 2 (`--dflash DRAFTER.gguf`, optional): a small model that guesses up to 7 tokens in one go, from what layers 20, 24,
+  28, 32 and 36 feed their mixers (`src/dflash.rs`, `kernels/dflash.h`). The draft layer still gives the first guess; only
+  where it gives that guess a chance of 0.8 or more (`--dflash-from`) the drafter runs too, and as many of its guesses are
+  tried as are expected to pay for the window. It needs up to 0.5 GiB more on the last card.
 - A window reads each expert's weights once for up to 4 of the tokens that picked it (8 tokens pick about 35 different
   experts, not 64), and small matrix products are cut into more, shorter waves: their time is that of one wave.
 - Taking guesses back costs no copies: the recurrent state stays at the last confirmed token and the next run first
@@ -47,34 +57,45 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
 
 3x WX 9100 at 150 W, Qwen4-35B-A3B-UD-Q4_K_XL. Writing, tokens/s, up to 256 tokens a prompt (`vega-moe drafts`):
 
-| prompt | no drafts | draft layer | with copying | with copying, temperature 1 |
-|---|---|---|---|---|
-| story | 68 | 78 | 76 | 75 |
-| explanation | 68 | 85 | 83 | 85 |
-| code | 69 | 107 | 106 | 103 |
-| arithmetic | 69 | 101 | 100 | 99 |
-| JSON | 66 | 121 | 134 | 130 |
-| Chinese prose | 68 | 76 | 74 | 72 |
-| **new text, all** | 68 | 92 | 92 | 90 |
-| rename in a file | 67 | 107 | 202 | 191 |
-| extend a class | 68 | 104 | 149 | 176 |
-| summary of a document | 67 | 91 | 102 | 90 |
-| quotes from a document | 66 | 99 | 127 | 118 |
-| **repeating text, all** | 67 | 101 | 141 | 135 |
+| prompt | no drafts | draft layer | with copying | with copying, temperature 1 | with copying and DFlash 2 | the same, experts split |
+|---|---|---|---|---|---|---|
+| story | 68 | 78 | 76 | 75 | 79 | 81 |
+| explanation | 68 | 85 | 83 | 85 | 98 | 105 |
+| code | 69 | 107 | 106 | 103 | 139 | 157 |
+| arithmetic | 69 | 101 | 100 | 99 | 134 | 151 |
+| JSON | 66 | 121 | 134 | 130 | 177 | 204 |
+| Chinese prose | 68 | 76 | 74 | 72 | 76 | 79 |
+| **new text, all** | 68 | 92 | 92 | 90 | 106 | 114 |
+| rename in a file | 67 | 107 | 202 | 191 | 206 | 254 |
+| extend a class | 68 | 104 | 149 | 176 | 176 | 196 |
+| summary of a document | 67 | 91 | 102 | 90 | 113 | 124 |
+| quotes from a document | 66 | 99 | 127 | 118 | 138 | 161 |
+| **repeating text, all** | 67 | 101 | 141 | 135 | 155 | 177 |
+
+Only the last column has the experts split. Split, at temperature 1: 108 (new) and 166 (repeating). Split without DFlash 2:
+99 and 160; in the same session neither split nor DFlash 2: 93 and 142.
 
 The copying rule was tuned on these prompts. On a separate conversation, without drafts and with copying: adding comments
 to a file 61 and 170, returning that code again 64 and 207, a short question about it 63 and 94.
 Two cards, with copying: 92 for new text, 141 for repeating text.
 
-A single token takes about 16.4 ms, a window of 4 about 25.6 ms, one of 8 about 34.4 ms. Plain reads reach about 340 GB/s on
+DFlash 2 is the Q4_K_M file; in the same session the engine without it wrote 93 and 143 (new, repeating). At temperature 1
+with it: 101 and 149, without 91 and 136. Two cards with it: 106 and 155. A pass of the drafter takes 3.2 ms; the BF16 file
+guesses little better, takes 4.1 ms and is no faster overall (103 and 156). The rule was chosen on 20 prompts, half of them
+not in this table. The separate conversation above: 178, 206 and 93 with it, 160, 207 and 96 without; 195, 238 and 98
+with the experts split as well.
+
+A single token takes about 16.4 ms, a window of 4 about 25.6 ms, one of 8 about 34.4 ms; with the experts split 21.6 and 30.2 ms. Plain reads reach about 340 GB/s on
 this card, which bounds the large products.
 
 `vega-moe compare` also measures how far windows and single steps are apart, next to a yardstick: two single-step runs that
 differ only in how the prompt's beginning was read. Over 1052 tokens the best token differed 9 times with windows and 2
-times in the yardstick, always at near-ties (at most 0.08 logits).
+times in the yardstick, always at near-ties (at most 0.08 logits). With the experts split: 3 times, at most 0.02.
 
 Reading, tokens/s (`vega-moe bench`; its writing column never
 drafts): 4096 tokens 1280 to 1420, 32768 tokens 1601; on 2 cards, before drafting was added, 1028 and 1097. 1024 tokens: about 930.
+Splitting the experts does not change this, but one of the first short prompts after a start was slower (690 to 725).
+Loading takes about 14 s with them split, 8 s without.
 
 ## Limits
 

@@ -83,8 +83,15 @@ pub struct Pinned<T> {
 unsafe impl<T: Send> Send for Pinned<T> {}
 impl<T: Copy> Pinned<T> {
     pub fn new(n: usize) -> Result<Self> {
+        Self::with(n, 0)
+    }
+    /// What a kernel writes here, kernels on other cards see while it runs.
+    pub fn coherent(n: usize) -> Result<Self> {
+        Self::with(n, 0x4000_0003) // coherent, mapped, for all cards
+    }
+    fn with(n: usize, flags: c_uint) -> Result<Self> {
         let mut p = null_mut();
-        ck(unsafe { hipHostMalloc(&mut p, (n * size_of::<T>()).max(64), 0) }, "hipHostMalloc")?;
+        ck(unsafe { hipHostMalloc(&mut p, (n * size_of::<T>()).max(64), flags) }, "hipHostMalloc")?;
         unsafe { std::ptr::write_bytes(p as *mut u8, 0, n * size_of::<T>()) };
         Ok(Self { p: p as *mut T, n })
     }

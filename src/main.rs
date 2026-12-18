@@ -1,5 +1,6 @@
 mod chat;
 mod check;
+mod dflash;
 mod engine;
 mod engram;
 mod gguf;
@@ -56,6 +57,16 @@ struct ModelArgs {
     /// when the draft layer agrees with the first of them
     #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u8).range(0..=7))]
     lookup: u8,
+    /// A DFlash 2 drafter made for the model (a GGUF): guesses up to 7 tokens in one go
+    #[arg(long)]
+    dflash: Option<PathBuf>,
+    /// Run it where the model's draft layer gives its own first draft at least this chance
+    #[arg(long, default_value_t = 0.8)]
+    dflash_from: f32,
+    /// With 3 or more cards: work on the experts of a window on all cards at once when it has at least this many tokens.
+    /// 0: never, which saves memory
+    #[arg(long, default_value_t = 2)]
+    split_from: usize,
 }
 
 #[derive(Subcommand)]
@@ -99,9 +110,19 @@ enum Cmd {
         n: usize,
         #[arg(short, long, default_value_t = 0.0)]
         temperature: f32,
-        /// Rules to try, --draft-min:--draft-gain:--lookup each. Default: the one in force
+        /// Rules to try, --draft-min:--draft-gain:--lookup each, with :--dflash-from after it if wanted. Default: the one in force
         #[arg(long, value_delimiter = ',')]
         rules: Vec<String>,
+    },
+    /// Print what the drafters propose at every position of greedy answers (none used), one JSON object an answer
+    DraftLog {
+        #[command(flatten)]
+        m: ModelArgs,
+        #[arg(short, long, default_value_t = 256)]
+        n: usize,
+        /// More questions: a JSON list of [name, question]
+        #[arg(long)]
+        prompts: Option<PathBuf>,
     },
     /// Print token ids: one JSON list for each text of a JSON list on standard input
     Tokenize {
@@ -180,9 +201,11 @@ fn open_gpus(m: &ModelArgs) -> Result<Vec<hip::Gpu>> {
 fn load(m: &ModelArgs) -> Result<(gguf::Gguf, engine::Engine)> {
     let gpus = open_gpus(m)?;
     let g = gguf::Gguf::open(&m.model)?;
-    let opt = engine::Options { max_ctx: m.ctx, chunk: m.chunk, engram_in_ram: !m.engram_mmap, snapshots: m.snapshots, drafts: m.drafts as usize, draft_min: m.draft_min, draft_gain: m.draft_gain, lookup: m.lookup as usize };
+    let opt = engine::Options { max_ctx: m.ctx, chunk: m.chunk, engram_in_ram: !m.engram_mmap, snapshots: m.snapshots, drafts: m.drafts as usize, draft_min: m.draft_min, draft_gain: m.draft_gain, lookup: m.lookup as usize, block_from: m.dflash_from, split_from: m.split_from };
+    ensure!(m.dflash.is_none() || m.drafts > 0, "--dflash works together with the model's draft layer: --drafts must not be 0");
+    let df = m.dflash.as_deref().map(gguf::Gguf::open).transpose()?;
     let t0 = std::time::Instant::now();
-    let e = engine::Engine::load(&g, gpus, &opt)?;
+    let e = engine::Engine::load(&g, df.as_ref(), gpus, &opt)?;
     eprintln!("loaded in {:.1} s", t0.elapsed().as_secs_f64());
     Ok((g, e))
 }
@@ -231,16 +254,27 @@ fn main() -> Result<()> {
         Cmd::Drafts { m, n, temperature, rules } => {
             let mut r = vec![];
             for s in &rules {
-                let [a, b, c] = s.split(':').collect::<Vec<_>>()[..] else { bail!("a rule is --draft-min:--draft-gain:--lookup, such as 0.15:1.7:7") };
-                r.push((a.parse()?, b.parse()?, c.parse()?));
+                match s.split(':').collect::<Vec<_>>()[..] {
+                    [a, b, c] => r.push((a.parse()?, b.parse()?, c.parse()?, m.dflash_from)),
+                    [a, b, c, d] => r.push((a.parse()?, b.parse()?, c.parse()?, d.parse()?)),
+                    _ => bail!("a rule is --draft-min:--draft-gain:--lookup, such as 0.15:1.7:7"),
+                }
             }
             if r.is_empty() {
-                r.push((m.draft_min, m.draft_gain, m.lookup as usize));
+                r.push((m.draft_min, m.draft_gain, m.lookup as usize, m.dflash_from));
             }
             let (g, mut e) = load(&m)?;
             let t = chat::Template::new(g.str("tokenizer.chat_template")?)?;
             let p = sample::Params { temperature, ..defaults(&g) };
             check::drafts(&mut e, &tokenizer::Tokenizer::new(&g)?, &t, &p, n, &r)
+        }
+        Cmd::DraftLog { m, n, prompts } => {
+            let extra = match prompts {
+                Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?)?,
+                None => vec![],
+            };
+            let (g, mut e) = load(&m)?;
+            check::draft_log(&mut e, &tokenizer::Tokenizer::new(&g)?, &chat::Template::new(g.str("tokenizer.chat_template")?)?, n, &extra)
         }
         Cmd::Tokenize { model, chat } => {
             let g = gguf::Gguf::open(&model)?;
@@ -265,6 +299,12 @@ fn main() -> Result<()> {
         }
         Cmd::Compare { m, reference, lengths, paths_only } => {
             let (g, mut e) = load(&m)?;
+            if let Some(d) = &m.dflash {
+                let (d, text) = (gguf::Gguf::open(d)?, tokenizer::Tokenizer::new(&g)?.encode(&check::DOC.repeat(9)));
+                for start in [1, 300, 2600, 9000] {
+                    check::dflash(&mut e, &d, &text, start)?;
+                }
+            }
             if !paths_only {
                 check::compare(&mut e, &reference)?;
             }
