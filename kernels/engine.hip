@@ -1,6 +1,7 @@
 // The forward pass of qwen4exp (Qwen4-35B-A3B) for one sequence, one card's layers. Math: llama.cpp's qwen4exp graph as
 // restated by mi-scream's q4e_kern.cuh; kernels written for gfx900. Layouts: common.h.
 #include "common.h"
+#include "half.h"
 
 // ================================================================ matrix products
 // Y[seg][row] = W[row][cols of seg] . X[cols of seg]. Block: (row group * segs + seg, token block); S waves share the
@@ -62,7 +63,8 @@ template <int TB> INL void to_tb_body(const float* in, float* out, int C, int T)
     }
 }
 // 1: one token, 4 and 8: a window of drafts, 16: a prompt
-#define TBS(X) X(1) X(4) X(8) X(16)
+#define FEW(X) X(1) X(4) X(8)
+#define TBS(X) FEW(X) X(16)
 #define F(TB) KERNEL to_tb_##TB(const float* in, float* out, int C, int T) { to_tb_body<TB>(in, out, C, T); }
 TBS(F)
 #undef F
@@ -83,8 +85,11 @@ INL void hc_combine_body(float* __restrict__ res, const float* __restrict__ y, c
     // the loads of 4 steps are issued together (see Words)
     const int c0 = b * 1024 + w * 256 + cl;
     const size_t at = ((size_t) tb * D + c0) * TB + t, yat = ((size_t) tb * N + (c0 & (N - 1))) * TB + t;
+    // every block begins at a multiple of 16 KB, which is the same memory channel: waves start at different steps
+    const int rot = TB == 16 ? (w + 4 * b + 5 * tb) & 15 : 0;
 #pragma unroll 1
-    for (int k = 0; k < 4 * TB; k += 4) {
+    for (int i = 0; i < TB; ++i) {
+        const int k = ((i + rot) & (TB - 1)) * 4;
         float v[4] = {}, u[4] = {}, m[4];
 #pragma unroll
         for (int e = 0; e < 4; ++e) m[e] = norm[c0 + (k + e) * (64 / TB)];
@@ -203,7 +208,7 @@ INL void hc_up_body(const u32* W, const float* P, const float* xr, const float* 
         hc_up_body<TY, TB>(W, P, xr, ssq, mixed, inj, rows);                                                            \
     }
 #define F(TB) F2(8, TB) F2(13, TB)
-TBS(F)
+FEW(F)
 #undef F
 
 // ================================================================ gated DeltaNet
@@ -354,8 +359,81 @@ INL void gdn_core_body(float* S, const float* Cp, int np, const float* C, const 
                                                 int spec) {                                                            \
         gdn_core_body<TB>(S, Cp, np, C, y, dt, sa, nw, out, T, spec);                                                  \
     }
-TBS(F)
+FEW(F)
 #undef F
+
+// The same recurrence for a prompt, spread wider. Blocks (64, 1) of 256: half a head's j a block, a quarter of its i a wave.
+// One loop over i finishes token t (S += k d^T, S^T q) and begins token t + 1 (S *= g, S^T k), so the waves meet once a
+// token. raw [t][4096]: S^T q / sqrt(128).
+KERNEL __launch_bounds__(256) gdn_scan(float* S, const float* C, const float* dt, const float* sa, float* raw, int T) {
+    constexpr int Q = HS / 4;
+    const int h = blockIdx.x >> 1, kh = h & 15, l = lane(), j = (blockIdx.x & 1) * 64 + l, w = wave();
+    __shared__ float2 part[2][4][64];
+    float* Sh = S + ((size_t) h * HS + w * Q) * HS + j;
+    float s[Q];
+#pragma unroll
+    for (int i = 0; i < Q; ++i) s[i] = Sh[i * HS];
+    const float dth = K(dt)[h], sah = K(sa)[h];
+    struct In {
+        float kq, v, beta, g;   // kq: lane i holds k[i], lane 32 + i q[i], of this wave's i
+    };
+    auto load = [&](int t) __attribute__((always_inline)) {
+        const float* c = C + (size_t) t * GC;
+        return In{c[(l < Q ? 2048 : 0) + kh * HS + w * Q + (l & (Q - 1))], c[4096 + h * HS + j], c[8192 + h], c[8192 + 32 + h]};
+    };
+    auto gain = [&](float v) __attribute__((always_inline)) {
+        const float a = v + dth;
+        return __expf((a > 20.f ? a : log1pf(__expf(a))) * sah);
+    };
+    In r = load(0);
+    float sk = 0.f, sq = 0.f;
+    {
+        const float g = gain(r.g);
+#pragma unroll
+        for (int i = 0; i < Q; ++i) s[i] *= g, sk = fmaf(s[i], rl(r.kq, i), sk);
+    }
+#pragma unroll 1
+    for (int t = 0; t <= T; ++t) {
+        const In next = load(min(t + 1, T - 1));
+        float2(&m)[4][64] = part[t & 1];
+        m[w][l] = make_float2(sk, sq);
+        __syncthreads();
+        const float2 a = m[0][l], b = m[1][l], c = m[2][l], e = m[3][l];
+        if (w == 0 && t) raw[(size_t) (t - 1) * 4096 + h * HS + j] = ((a.y + b.y) + (c.y + e.y)) * 0.08838834764831845f;
+        if (t == T) break;
+        const float d = (r.v - ((a.x + b.x) + (c.x + e.x))) * sigm(r.beta), g = t + 1 < T ? gain(next.g) : 1.f;
+        sk = sq = 0.f;
+#pragma unroll
+        for (int i = 0; i < Q; ++i) {
+            const float v = fmaf(rl(r.kq, i), d, s[i]);
+            sq = fmaf(v, rl(r.kq, Q + i), sq);
+            s[i] = v * g;
+            sk = fmaf(s[i], rl(next.kq, i), sk);
+        }
+        r = next;
+    }
+#pragma unroll
+    for (int i = 0; i < Q; ++i) Sh[i * HS] = s[i];
+}
+// What follows it: each head's rms norm, weight, sigmoid(z); the input of ssm_out in 16 bits. Blocks (32, token blocks) of 128
+KERNEL __launch_bounds__(128) gdn_norm(const float* raw, const float* y, const float* nw, _Float16* o, float* os, int T) {
+    const int h = blockIdx.x, tb = blockIdx.y, j = threadIdx.x, w = wave();
+    __shared__ float part[2][16];
+    float v[16];
+#pragma unroll
+    for (int t = 0; t < 16; ++t) v[t] = tb * 16 + t < T ? raw[(size_t) (tb * 16 + t) * 4096 + h * HS + j] : 0.f;
+#pragma unroll
+    for (int t = 0; t < 16; ++t) {
+        const float s = wsum(v[t] * v[t]);
+        if (lane() == 0) part[w][t] = s;
+    }
+    __syncthreads();
+    const float wj = nw[j];
+#pragma unroll
+    for (int t = 0; t < 16; ++t)
+        v[t] *= rsq((part[0][t] + part[1][t]) * (1.f / HS) + EPS) * wj * sigm(y[((size_t) tb * QKVZBA + 8192 + h * HS + j) * 16 + t]);
+    put_halves(v, o + ((size_t) tb * 4096 + h * HS + w * 64) * 16, os + ((size_t) tb * 64 + h * 2 + w) * 16);
+}
 
 // ================================================================ attention
 constexpr int QKV = 9216, HD = 256, NQ = 16, NKV = 2, QSA_TOP = 512, QSA_DENSE = 4 * QSA_TOP + 3;
@@ -856,98 +934,12 @@ KERNEL moe_jobs(const int* sel, int T, int* njobs, int* jexp, int* jpair) {
         jpair[(base[e] + (k >> 4)) * 16 + (k & 15)] = p;
     }
 }
-// [tb][C][16] -> [t][C]. Blocks (C / 64, token blocks) of 64, transposed in LDS so that memory sees whole lines
-KERNEL __launch_bounds__(64) to_rows16(const float* __restrict__ x, float* __restrict__ o, int C) {
-    const int c0 = blockIdx.x * 64, tb = blockIdx.y, l = threadIdx.x;
-    __shared__ float m[16][64];
-#pragma unroll
-    for (int k = 0; k < 16; ++k) m[l & 15][k * 4 + (l >> 4)] = x[((size_t) tb * C + c0 + k * 4) * 16 + l];
-    __syncthreads();
-#pragma unroll
-    for (int k = 0; k < 16; ++k) o[(size_t) (tb * 16 + k) * C + c0 + l] = m[k][l];
-}
-// the jobs' inputs [job][2048][16] from the rows [t][2048]. Blocks (32, jobs) of 64
-KERNEL __launch_bounds__(64) moe_gather(const float* __restrict__ x, const int* njobs, const int* jpair, float* __restrict__ jx) {
-    const int j = blockIdx.y, c0 = blockIdx.x * 64, l = threadIdx.x;
-    if (j >= K(njobs)[0]) return;
-    __shared__ float m[64][16];
-    cint* pr = K(jpair) + j * 16;
-#pragma unroll
-    for (int s = 0; s < 16; ++s) {
-        const int p = pr[s];
-        m[l][s] = p < 0 ? 0.f : x[(size_t) (p >> 3) * N + c0 + l];
-    }
-    __syncthreads();
-#pragma unroll
-    for (int k = 0; k < 16; ++k) jx[((size_t) j * N + c0 + k * 4) * 16 + l] = m[k * 4 + (l >> 4)][l & 15];
-}
-// jh [job][512][16] = silu(gate . x) * (up . x). Blocks (8, jobs) of 256: waves 0 and 1 the gate's halves of the
-// columns, 2 and 3 the up's
-template <int TY> INL void moe_gu16_body(const u32* G, const u32* U, const int* njobs, const int* jexp, const float* jx, float* jh) {
-    const int j = blockIdx.y, rg = blockIdx.x, l = lane(), w = wave(), c0 = (w & 1) * 4;
-    if (j >= K(njobs)[0]) return;
-    __shared__ float part[4][64][16];
-    const u32* p = (w < 2 ? G : U) + (((size_t) K(jexp)[j] * FRG + rg) * 8 + c0) * sw<TY>() * 64 + l;
-    cfloat* x = K(jx) + ((size_t) j * N + c0 * 256) * 16;
-    float a[16] = {};
-#pragma unroll 1
-    for (int i = 0; i < 4; ++i) super256<TY, 16>(a, p + i * sw<TY>() * 64, x + i * 256 * 16);
-#pragma unroll
-    for (int s = 0; s < 16; ++s) part[w][l][s] = a[s];
-    __syncthreads();
-    if (w == 0) {
-#pragma unroll
-        for (int s = 0; s < 16; ++s)
-            jh[(((size_t) j * FF) + rg * 64 + l) * 16 + s] = silu(part[0][l][s] + part[1][l][s]) * (part[2][l][s] + part[3][l][s]);
-    }
-}
-// jy [pair][2048] = down . h. Blocks (32, jobs) of 64
-template <int TY> INL void moe_down16_body(const u32* Dn, const int* njobs, const int* jexp, const int* jpair, const float* jh, float* jy) {
-    const int j = blockIdx.y, rg = blockIdx.x, l = threadIdx.x;
-    if (j >= K(njobs)[0]) return;
-    const size_t o = ((size_t) K(jexp)[j] * 32 + rg) * 2 * sw<TY>() * 64 + l;
-    cfloat* x = K(jh) + (size_t) j * FF * 16;
-    float a[16] = {};
-    super256<TY, 16>(a, Dn + o, x);
-    super256<TY, 16>(a, Dn + o + sw<TY>() * 64, x + 256 * 16);
-    cint* pr = K(jpair) + j * 16;
-#pragma unroll
-    for (int s = 0; s < 16; ++s) {
-        const int p = pr[s];
-        if (p >= 0) jy[(size_t) p * N + rg * 64 + l] = a[s];
-    }
-}
-#define MOE16(TY)                                                                                                      \
-    KERNEL __launch_bounds__(256) moe_gu16_##TY(const u32* G, const u32* U, const int* njobs, const int* jexp, const float* jx, float* jh) {  \
-        moe_gu16_body<TY>(G, U, njobs, jexp, jx, jh);                                                                  \
-    }                                                                                                                  \
-    KERNEL moe_down16_##TY(const u32* Dn, const int* njobs, const int* jexp, const int* jpair, const float* jh,        \
-                           float* jy) {                                                                                \
-        moe_down16_body<TY>(Dn, njobs, jexp, jpair, jh, jy);                                                           \
-    }
-MOE16(8) MOE16(12) MOE16(13) MOE16(14)
 // the shared expert's h from its stacked gate | up product [tb][1024][16]. Blocks (8, token blocks) of 64
 KERNEL swiglu16(const float* gu, float* h) {
     const int r = blockIdx.x * 64 + threadIdx.x, tb = blockIdx.y;
 #pragma unroll
     for (int s = 0; s < 16; ++s)
         h[((size_t) tb * FF + r) * 16 + s] = silu(gu[((size_t) tb * 2 * FF + r) * 16 + s]) * gu[((size_t) tb * 2 * FF + FF + r) * 16 + s];
-}
-// y [tb][2048][16] = sum_k w_k jy[t * 8 + k] + w_8 shared. Blocks (32, token blocks) of 64
-KERNEL moe_sum16(const float* jy, const float* sh, const float* ws, float* y, int T) {
-    const int r = blockIdx.x * 64 + threadIdx.x, tb = blockIdx.y;
-#pragma unroll 1
-    for (int i = 0; i < 16; ++i) {
-        const int t = tb * 16 + i;
-        float s = 0.f;
-        if (t < T) {
-            cfloat* w = K(ws) + (size_t) t * 9;
-#pragma unroll
-            for (int k = 0; k < 8; ++k) s += w[k] * jy[((size_t) t * 8 + k) * N + r];
-            s += w[8] * sh[((size_t) tb * N + r) * 16 + i];
-        }
-        y[((size_t) tb * N + r) * 16 + i] = s;
-    }
 }
 
 // ================================================================ the engram (PLE) layer

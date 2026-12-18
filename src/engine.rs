@@ -16,6 +16,7 @@ const F: usize = 4; // bytes of an f32
 const INBOX: usize = 2; // chunks that can wait between two cards
 const FEED: usize = 3; // chunks of host input in flight
 const ATTN_PARTS: usize = 16;
+const CHUNK_ROOT: f32 = 32.0; // tokens: see `chunk_for`
 const MTP_FEED: usize = 6; // the same for the draft layer, whose card runs behind the first
 
 /// The most tokens one window takes: the current one and its drafts.
@@ -80,6 +81,9 @@ struct Scratch {
     jy: Buf,
     sh_gu: Buf,
     sh_y: Buf,
+    /// a product's input in 16 bits, and its scales
+    xh: Buf,
+    xs: Buf,
 }
 
 struct PleMem {
@@ -381,11 +385,21 @@ impl Engine {
         Ok(())
     }
 
+    /// The chunk a prompt of n tokens is read in. Larger ones cost less a token, but the last card idles while the first
+    /// chunk is on its way to it, and the first card while the last chunk is: the best size grows with the root of n.
+    fn chunk_for(&self, n: usize) -> usize {
+        let waits = self.cards.len() - 1;
+        if waits == 0 {
+            return self.chunk;
+        }
+        let best = (CHUNK_ROOT * n as f32 / waits as f32).sqrt() as usize;
+        best.next_multiple_of(16).clamp(64.min(self.chunk), self.chunk)
+    }
     /// Reads `toks` without producing logits. `progress(done)` after each chunk is handed out; false stops.
     pub fn read(&mut self, toks: &[i32], mut progress: impl FnMut(usize) -> bool) -> Result<bool> {
         let mut done = 0;
         self.tap_from = (self.tokens.len() + toks.len()).saturating_sub(dflash::SEEN + WINDOW);
-        for part in toks.chunks(self.chunk) {
+        for part in toks.chunks(self.chunk_for(toks.len())) {
             if part.len() >= 4 {
                 self.run(part, 16, Want::Nothing)?;
             } else {
@@ -819,11 +833,13 @@ impl Card {
             njobs: g.alloc(64)?,
             jexp: g.alloc(jobs * 4)?,
             jpair: g.alloc(jobs * 64)?,
-            rows: f(N)?,
-            jx: g.alloc(jobs * N * 16 * F)?,
+            rows: f(N / 2)?,
+            jx: g.alloc(jobs * (N / 2 + N / 64) * 16 * F)?,
             jy: f(8 * N)?,
             sh_gu: f(3 * FF)?,
             sh_y: f(N)?,
+            xh: f(D / 2)?,
+            xs: f(D / 64)?,
         };
         let ple = if first {
             let many = |n: usize| (0..FEED).map(|_| Pinned::new(n)).collect::<Result<Vec<_>>>();
@@ -1005,6 +1021,10 @@ impl Pass<'_> {
     }
     fn mm_of(&self, m: &Mat, groups: usize, segs: usize, tbs: usize, x: u64, y: u64) -> Result<()> {
         let sbs = m.cols / segs / 256;
+        if self.tb == 16 && tbs * 16 * m.cols * 2 <= self.sc.xh.bytes {
+            launch!(self.g, "to_half", (m.cols / 64, tbs), 64; x, &self.sc.xh, &self.sc.xs, m.cols)?;
+            return self.mm_half(m, groups, segs, tbs, y);
+        }
         let waves = match self.tb {
             1 | 4 | 8 if sbs % 8 == 0 => 8,
             1 => 4,
@@ -1020,6 +1040,16 @@ impl Pass<'_> {
         ensure!(sbs % waves == 0, "no kernel for {} columns", m.cols);
         let name = format!("mm_{}_{}_{waves}", m.ty, self.tb);
         launch!(self.g, &name, (groups * segs, tbs), 64 * waves; &m.buf, x, y, m.cols / segs, segs, groups)
+    }
+    /// y = m . the input the last product had, for prompts.
+    fn mm_half(&self, m: &Mat, groups: usize, segs: usize, tbs: usize, y: u64) -> Result<()> {
+        let sbs = m.cols / segs / 256;
+        let waves = if sbs % 4 == 0 { 4 } else if sbs % 2 == 0 { 2 } else { 1 };
+        launch!(self.g, &format!("mh_{}_{waves}", m.ty), (tbs, groups * segs), 64 * waves; &m.buf, &self.sc.xh, &self.sc.xs, y, m.cols / segs, segs, groups)
+    }
+    /// Another product of the input the last one had.
+    fn mm_same(&self, m: &Mat, x: u64, y: u64) -> Result<()> {
+        if self.tb == 16 { self.mm_half(m, m.groups, 1, self.tbs, y) } else { self.mm(m, 1, x, y) }
     }
     /// As `mm`, but may leave 4 partial sums, each over a quarter of 2048 columns: a small product of few tokens is faster
     /// so. Returns how many, 1 or 4.
@@ -1058,6 +1088,10 @@ impl Pass<'_> {
     fn hc(&self, w: &Hc) -> Result<()> {
         let s = self.sc;
         self.mm(&w.down, 4, s.xr.ptr, s.hc_p.ptr)?;
+        if self.tb == 16 {
+            launch!(self.g, "hc_lo", (self.tbs, 1), 256; &s.hc_p, &s.ssq, &s.xh, &s.xs, &s.inj)?;
+            return launch!(self.g, &format!("hc_mix_{}", w.up.ty), (self.tbs, 32), 256; &w.up.buf, &s.xh, &s.xs, &s.xr, &s.ssq, &s.mixed);
+        }
         let block = if w.up.ty == 8 && self.spec() == 1 { 512 } else { 256 };
         launch!(self.g, &format!("hc_up_{}_{}", w.up.ty, self.tb), (32, self.tbs), block; &w.up.buf, &s.hc_p, &s.xr, &s.ssq, &s.mixed, &s.inj, &s.rows4)
     }
@@ -1066,6 +1100,15 @@ impl Pass<'_> {
         let c = if self.tb == 16 { &s.conv } else { &inp[new] };
         self.mm(&w.qkvz, 1, s.mixed.ptr, s.proj.ptr)?;
         launch!(self.g, &self.k("gdn_conv"), (65, self.tbs), 128; &s.proj, &w.conv, &conv[flip], &conv[new], c, self.t, tail.off, spec)?;
+        if self.tb == 16 {
+            if tail.pending > 0 {
+                let i = &inp[flip];
+                launch!(self.g, "gdn_core_1", (32, 1), 128; st, i, tail.pending, i, &s.proj, &w.dt, &w.a, &w.norm, &s.mix_out, 0, 0)?;
+            }
+            launch!(self.g, "gdn_scan", (64, 1), 256; st, c, &w.dt, &w.a, &s.mix_out, self.t)?;
+            launch!(self.g, "gdn_norm", (32, self.tbs), 128; &s.mix_out, &s.proj, &w.norm, &s.xh, &s.xs, self.t)?;
+            return self.mm_half(&w.out, w.out.groups, 1, self.tbs, s.y.ptr);
+        }
         launch!(self.g, &self.k("gdn_core"), (32, 1), 128; st, &inp[flip], tail.pending, c, &s.proj, &w.dt, &w.a, &w.norm, &s.mix_out, self.t, spec)?;
         self.mm(&w.out, 1, s.mix_out.ptr, s.y.ptr)
     }
@@ -1073,7 +1116,7 @@ impl Pass<'_> {
     fn attn_inputs(&self, w: &Attn, k: &Buf, v: &Buf, raw: &Buf, pool: &Buf) -> Result<()> {
         let (s, t, pos) = (self.sc, self.t, self.pos);
         self.mm(&w.qkv, 1, s.mixed.ptr, s.proj.ptr)?;
-        self.mm(&w.idx, 1, s.mixed.ptr, s.idx_y.ptr)?;
+        self.mm_same(&w.idx, s.mixed.ptr, s.idx_y.ptr)?;
         launch!(self.g, &self.k("attn_prep"), (20, t), 64; &s.proj, &w.q_norm, &w.k_norm, &s.q, k, v, pos)?;
         launch!(self.g, &self.k("idx_prep"), (5, t), 64; &s.idx_y, &w.idx_q_norm, &w.idx_k_norm, &s.idx_q, raw, pool, pos)
     }
@@ -1160,12 +1203,14 @@ impl Pass<'_> {
         // at most this many jobs of 16; a block past the real count leaves at once
         let jobs = t / 2 + (t * 8).min(256);
         launch!(self.g, "moe_jobs", (1, 1), 256; &s.sel, t, &s.njobs, &s.jexp, &s.jpair)?;
-        launch!(self.g, "to_rows16", (N / 64, self.tbs), 64; &s.mixed, &s.rows, N)?;
-        launch!(self.g, "moe_gather", (32, jobs), 64; &s.rows, &s.njobs, &s.jpair, &s.jx)?;
-        launch!(self.g, &format!("moe_gu16_{}", w.gate.ty), (8, jobs), 256; &w.gate.buf, &w.up.buf, &s.njobs, &s.jexp, &s.jx, &s.moe_h)?;
-        launch!(self.g, &format!("moe_down16_{}", w.down.ty), (32, jobs), 64; &w.down.buf, &s.njobs, &s.jexp, &s.jpair, &s.moe_h, &s.jy)?;
+        // `route` has left `mixed` in 16 bits
+        let (js, hs) = (s.jx.ptr + (jobs * N * 16 * 2) as u64, s.moe_h.ptr + (jobs * FF * 16 * 2) as u64);
+        launch!(self.g, "to_rows16", (N / 64, self.tbs), 64; &s.xh, &s.rows, N)?;
+        launch!(self.g, "moe_gather", (32, jobs), 64; &s.rows, &s.xs, &s.njobs, &s.jpair, &s.jx, js)?;
+        launch!(self.g, &format!("moe_gu16_{}", w.gate.ty), (8, jobs), 256; &w.gate.buf, &w.up.buf, &s.njobs, &s.jexp, &s.jpair, &s.jx, js, &s.moe_h, hs)?;
+        launch!(self.g, &format!("moe_down16_{}", w.down.ty), (32, jobs), 64; &w.down.buf, &s.njobs, &s.jexp, &s.jpair, &s.moe_h, hs, &s.jy)?;
         let h = s.sh_gu.f(self.tbs * 16 * 2 * FF);
-        self.mm(&w.sh_gu, 1, s.mixed.ptr, s.sh_gu.ptr)?;
+        self.mm_same(&w.sh_gu, s.mixed.ptr, s.sh_gu.ptr)?;
         launch!(self.g, "swiglu16", (8, self.tbs), 64; &s.sh_gu, h)?;
         self.mm(&w.sh_down, 1, h, s.sh_y.ptr)?;
         launch!(self.g, "moe_sum16", (32, self.tbs), 64; &s.jy, &s.sh_y, &s.wsel, &s.y, t)

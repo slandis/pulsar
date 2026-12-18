@@ -150,6 +150,18 @@ enum Cmd {
         #[arg(long)]
         paths_only: bool,
     },
+    /// How well the model predicts a text file after reading what comes before (mean -ln p a token; lower is better)
+    Score {
+        #[command(flatten)]
+        m: ModelArgs,
+        file: PathBuf,
+        /// Tokens read as a prompt before each scored stretch
+        #[arg(long, default_value_t = 1024)]
+        before: usize,
+        /// Tokens scored after it
+        #[arg(short, long, default_value_t = 128)]
+        n: usize,
+    },
     /// Measure reading and writing speed
     Bench {
         #[command(flatten)]
@@ -319,6 +331,11 @@ fn main() -> Result<()> {
             }
             let doc = tokenizer::Tokenizer::new(&g)?.encode(check::DOC);
             check::windows(&mut e, &doc, 100, doc.len() - 100)
+        }
+        Cmd::Score { m, file, before, n } => {
+            let (g, mut e) = load(&m)?;
+            let text = tokenizer::Tokenizer::new(&g)?.encode(&std::fs::read_to_string(&file)?);
+            check::score(&mut e, &text, before, n)
         }
         Cmd::Bench { m, prompts, gen_tokens } => check::bench(&mut load(&m)?.1, &prompts, gen_tokens),
     }

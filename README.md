@@ -85,16 +85,26 @@ guesses little better, takes 4.1 ms and is no faster overall (103 and 156). The 
 not in this table. The separate conversation above: 178, 206 and 93 with it, 160, 207 and 96 without; 195, 238 and 98
 with the experts split as well.
 
-A single token takes about 16.4 ms, a window of 4 about 25.6 ms, one of 8 about 34.4 ms; with the experts split 21.6 and 30.2 ms. Plain reads reach about 340 GB/s on
-this card, which bounds the large products.
+A single token takes about 16.4 ms, a window of 4 about 25.6 ms, one of 8 about 34.4 ms; with the experts split 21.6 and
+30.2 ms. Plain reads reach about 340 GB/s on this card, which bounds the large products.
 
 `vega-moe compare` also measures how far windows and single steps are apart, next to a yardstick: two single-step runs that
 differ only in how the prompt's beginning was read. Over 1052 tokens the best token differed 9 times with windows and 2
 times in the yardstick, always at near-ties (at most 0.08 logits). With the experts split: 3 times, at most 0.02.
 
-Reading, tokens/s (`vega-moe bench`; its writing column never
-drafts): 4096 tokens 1280 to 1420, 32768 tokens 1601; on 2 cards, before drafting was added, 1028 and 1097. 1024 tokens: about 930.
-Splitting the experts does not change this, but one of the first short prompts after a start was slower (690 to 725).
+Reading, tokens/s (`vega-moe bench`), three cards:
+
+| prompt tokens | 256 | 512 | 1024 | 2048 | 4096 | 16384 | 32768 |
+|---|---|---|---|---|---|---|---|
+| | 1288 | 1564 | 1939 | 2186 | 2302 | 2492 | 2487 |
+
+Single runs; the first prompt after a start is slower (1024 tokens: 1444). Prompts are read with matrix products in packed
+16-bit floats, which the cards do twice as fast as 32-bit ones, and in chunks that grow with the prompt up to `--chunk`.
+Writing stays in 32 bits. The rounding is far smaller than that of the model's 4-bit weights, but it changes which of two
+nearly tied experts is picked: with the beginning of a prompt read the two ways, the best token differed 47 times in 1052,
+at most 0.8 logits apart (2 times with 32-bit reading). It does not predict text measurably worse: after prompts of 1024
+tokens, 8832 tokens of documents and code cost 1.7721 nats each, against 1.7707 with 32-bit reading (difference 0.0014 +-
+0.0017; `vega-moe score FILE` measures this). `vega-moe verify` checks that no sum of the model can overflow.
 Loading takes about 14 s with them split, 8 s without.
 
 ## Limits

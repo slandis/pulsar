@@ -11,8 +11,34 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
+/// Marks the 16-bit kernels in the list below.
+const HALF: usize = 1 << 20;
+
+/// The 16-bit kernels sum up 16 products, the inputs at most 256, before they go on in 32 bits: more than 65504 would
+/// overflow. Looks for the largest such sum any matrix of the model allows.
+pub fn range(g: &Gguf) -> Result<()> {
+    let (mut most, mut of) = (0f32, String::new());
+    for name in g.names() {
+        let Ok(t) = g.tensor(name) else { continue };
+        if t.cols % 256 != 0 || t.rows < 2 || name == "per_layer_token_embd.weight" || name == "token_embd.weight" || pack::super_words(t.ty).is_none() {
+            continue;
+        }
+        let m = (0..t.rows).into_par_iter().map_init(|| vec![0f32; t.cols], |v, r| {
+            pack::dequant_row(t.ty, t.row(r), v);
+            v.chunks_exact(16).map(|c| c.iter().map(|x| x.abs()).sum::<f32>()).fold(0f32, f32::max)
+        }).reduce(|| 0f32, f32::max);
+        if m > most {
+            (most, of) = (m, name.clone());
+        }
+    }
+    println!("largest sum in 16 bits: {:.0} of 65504 ({of})", most * 256.0);
+    ensure!(most * 256.0 < 65504.0, "{of}: too large for the 16-bit kernels");
+    Ok(())
+}
+
 /// Every matrix kernel against a scalar product over the GGUF's own rows, on one card.
 pub fn kernels(g: &Gguf, gpu: &Gpu) -> Result<()> {
+    range(g)?;
     let mut seen = vec![];
     let names = [
         "blk.0.attn_qkv_gate.weight", "blk.0.ffn_gate_exps.weight", "blk.24.ffn_gate_exps.weight", "output.weight",
@@ -37,7 +63,9 @@ pub fn kernels(g: &Gguf, gpu: &Gpu) -> Result<()> {
         // (tokens, waves, 64s of columns a wave or 0 for an equal share of all)
         let whole = [(1, 4), (1, 8), (4, 2), (4, 4), (4, 8), (8, 4), (8, 8), (16, 1), (16, 4)].map(|(tb, w)| (tb, w, 0));
         let fine = [(1, 8, 1), (4, 8, 1), (8, 8, 1), (4, 16, 2), (8, 16, 2)];
-        for (tb, waves, cells) in whole.into_iter().chain(fine) {
+        let halves = [1, 2, 4].map(|w| (16, w, HALF));
+        for (tb, waves, cells) in whole.into_iter().chain(fine).chain(halves) {
+            let (half, cells) = (cells == HALF, cells % HALF);
             let of = if cells == 0 { t.cols } else { waves * cells * 64 };   // columns of one partial sum
             if if cells == 0 { sbs % waves != 0 } else { t.cols % of != 0 || !matches!(t.ty as i32, 0 | 8 | 30) } {
                 continue;
@@ -47,8 +75,15 @@ pub fn kernels(g: &Gguf, gpu: &Gpu) -> Result<()> {
             let dx = gpu.upload(&x)?;
             let one = p.groups * 64 * tb;
             let dy = gpu.alloc(segs * one * 4)?;
-            let name = if cells == 0 { format!("mm_{}_{tb}_{waves}", t.ty as i32) } else { format!("mf_{}_{tb}_{waves}_{cells}", t.ty as i32) };
-            launch!(gpu, &name, (p.groups * segs, 1), 64 * waves; &w, &dx, &dy, of, segs, p.groups)?;
+            let name = if half { format!("mh_{}_{waves}", t.ty as i32) } else if cells == 0 { format!("mm_{}_{tb}_{waves}", t.ty as i32) } else { format!("mf_{}_{tb}_{waves}_{cells}", t.ty as i32) };
+            if half {
+                let (h, c) = (gpu.alloc(x.len() * 2)?, gpu.alloc(x.len() / 16)?);
+                launch!(gpu, "to_half", (t.cols / 64, 1), 64; &dx, &h, &c, t.cols)?;
+                launch!(gpu, &name, (1, p.groups), 64 * waves; &w, &h, &c, &dy, of, 1usize, p.groups)?;
+                gpu.sync()?;
+            } else {
+                launch!(gpu, &name, (p.groups * segs, 1), 64 * waves; &w, &dx, &dy, of, segs, p.groups)?;
+            }
             let mut parts = vec![0f32; segs * one];
             gpu.get(&mut parts, dy.ptr)?;
             gpu.sync()?;
@@ -66,8 +101,8 @@ pub fn kernels(g: &Gguf, gpu: &Gpu) -> Result<()> {
                     worst = worst.max((s - y[r * tb + k] as f64).abs() / a.max(1e-30));
                 }
             }
-            println!("{:<6} {:>5} cols, {tb:>2} tokens, {waves} waves{}: largest error {worst:.1e}", format!("{:?}", t.ty), t.cols, if cells == 0 { String::new() } else { format!(" of {} columns", cells * 64) });
-            ensure!(worst < 2e-6, "{name}: the kernel does not compute the matrix product");
+            println!("{:<6} {:>5} cols, {tb:>2} tokens, {waves} waves{}{}: largest error {worst:.1e}", format!("{:?}", t.ty), t.cols, if cells == 0 { String::new() } else { format!(" of {} columns", cells * 64) }, if half { ", 16 bits" } else { "" });
+            ensure!(worst < if half { 1e-3 } else { 2e-6 }, "{name}: the kernel does not compute the matrix product");
         }
     }
     ensure!(seen.iter().any(|s| s.0 == Ty::Q8_0), "nothing was checked");
@@ -284,6 +319,15 @@ pub fn speed(gpu: &Gpu) -> Result<()> {
                 "{:<5} {:>5} x 2048, {:>3} tokens, {waves} waves: {:>7.1} us, {:>5.0} GB/s of weights, {:>5.2} T multiply-adds/s",
                 format!("{ty:?}"), groups * 64, blocks * tb, s * 1e6, bytes as f64 / s / 1e9, (groups * 64 * 2048 * blocks * tb) as f64 / s / 1e12
             );
+            if tb == 16 {
+                let (h, c) = (gpu.zeros(blocks * 16 * 2048 * 2)?, gpu.zeros(blocks * 16 * 32 * 4)?);
+                let t = time(200, Box::new(|| launch!(gpu, "to_half", (32, blocks), 64; &x, &h, &c, 2048usize)))?;
+                for waves in [1, 2, 4] {
+                    let name = format!("mh_{}_{waves}", ty as i32);
+                    let s = time(200, Box::new(|| launch!(gpu, &name, (blocks, groups), 64 * waves; &w, &h, &c, &y, 2048usize, 1usize, groups)))?;
+                    println!("      in 16 bits, {waves} waves: {:>7.1} us, {:>5.2} T multiply-adds/s, and {:.1} us to convert", s * 1e6, (groups * 64 * 2048 * blocks * tb) as f64 / s / 1e12, t * 1e6);
+                }
+            }
         }
     }
     Ok(())
@@ -627,5 +671,26 @@ pub fn drafts(e: &mut Engine, tok: &crate::tokenizer::Tokenizer, t: &crate::chat
         println!("    all new  {:>6.1}\n    all rest {:>6.1}", tokens[0] as f64 / secs[0], tokens[1] as f64 / secs[1]);
         crate::hip::report(e.first_gpu(), "writing, a token", tokens[0] + tokens[1]);
     }
+    Ok(())
+}
+
+/// How well the model predicts a text after reading what comes before it: reads `before` tokens as a prompt and
+/// takes -ln p of each of the next `n`, again and again through the text. One line a stretch, then the mean.
+pub fn score(e: &mut Engine, text: &[i32], before: usize, n: usize) -> Result<()> {
+    let mut all = vec![];
+    for part in text.chunks_exact(before + n + 1) {
+        e.reset()?;
+        e.read(&part[..before], |_| true)?;
+        let mut v = vec![];
+        for w in part[before..].windows(2) {
+            e.step(w[0], Want::Logits)?;
+            let l = e.logits(0);
+            let top = l.iter().cloned().fold(f32::MIN, f32::max) as f64;
+            v.push(top + l.iter().map(|x| (*x as f64 - top).exp()).sum::<f64>().ln() - l[w[1] as usize] as f64);
+        }
+        println!("{:.5}", v.iter().sum::<f64>() / n as f64);
+        all.extend(v);
+    }
+    println!("mean of {} tokens: {:.5}", all.len(), all.iter().sum::<f64>() / all.len().max(1) as f64);
     Ok(())
 }

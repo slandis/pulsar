@@ -84,9 +84,19 @@ template <int n> struct Words {
 INL float ub(u32 u, int b) { return (float) ((u >> (8 * b)) & 0xffu); }
 
 // calls f(column, weight) for the 256 columns of this lane's row; p: this lane's first word
+// A weight as byte * s + m: a float, or rounded to a half by the same instruction
+struct Scaled {
+    float b, s, m;
+    INL operator float() const { return fmaf(b, s, m); }
+    INL operator _Float16() const {
+        int o;
+        asm("v_mad_mixlo_f16 %0, %1, %2, %3" : "=v"(o) : "v"(b), "v"(s), "v"(m));
+        return __builtin_bit_cast(_Float16, (u16) o);
+    }
+};
 template <class F> INL void quad(u32 u, float s, float m, int c, F&& f) {
 #pragma unroll
-    for (int b = 0; b < 4; ++b) f(c + b, fmaf(ub(u, b), s, m));   // weight = byte * s + m
+    for (int b = 0; b < 4; ++b) f(c + b, Scaled{ub(u, b), s, m});
 }
 // CELLS: how many times 64 columns; fewer than 4 only for the types whose every 64 columns stand alone (not Q4K to Q6K).
 // rot: which 64 columns to begin with. Only Q8 uses it: its groups would all start on the same few memory channels, and
