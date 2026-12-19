@@ -19,7 +19,7 @@ Needs Rust, `hipcc` and the HIP runtime. rocBLAS is not used.
 
 `--gpus all` ignores `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES`; without `--gpus` they apply. Other options:
 `--ctx`, `--chunk`, `--snapshots`, `--drafts 0` (no drafting), `--lookup 0` (no copying), `--engram-mmap` (leave the table in its file, in the page cache); for `serve` also
-`--host`, `--port`, `--api-key`, `--parallel N` (requests worked on at once, 1 by default). `VEGA_PROFILE=1` with `bench` prints the time of every kernel.
+`--host`, `--port`, `--api-key`, `--parallel N` (requests worked on at once, 1 by default), `--shared-chunk`. `VEGA_PROFILE=1` with `bench` prints the time of every kernel.
 
 The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/completions`, `/v1/models` and `/health`.
 
@@ -35,7 +35,7 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
   If a card does not answer, the request fails after about 20 s and the next one starts clean.
 - With `--parallel` above 1, each request has its own caches and their passes follow each other through the cards, so that the
   cards work on different requests at the same time; a pass still holds one request's tokens only. Answers are the same as
-  alone. Memory for every request is set aside at the start, which can shorten the default context. The experts are not
+  alone, but for the rounding of prompts read in smaller steps (below). Memory for every request is set aside at the start, which can shorten the default context. The experts are not
   split then unless `--split-from` is given: that would take most of the context and only helps while one request is
   alone. With DFlash 2 the last card gets two layers fewer, to make up for the drafter's time. A follow-up goes on from its
   saved state, but a beginning shared by different requests, such as a system prompt, is read for each conversation.
@@ -111,8 +111,21 @@ tokens; the total includes reading the prompts):
 | `--parallel 6`, 4 clients | 172 | 61 | 0.51 s |
 | `--parallel 6`, 6 clients | 173 | 38 | 0.67 s |
 
-A long prompt slows the others down while it is read: three writers fell from 78 to 20 tokens/s each, with pauses of up to
-0.55 s, and the prompt took 11.5 s instead of 8.3.
+A long prompt slows the others down while it is read, so it is read in steps of at most `--shared-chunk` tokens (128) while
+any of them is writing. With `--parallel 4`, three writers and a prompt of 16647 tokens, which takes 7.0 s alone; the writers'
+speed and pauses are those during the reading, 74 tokens/s each without it:
+
+| step | each writer, tokens/s | usual pause | prompt |
+|---|---|---|---|
+| 512 | 8 | 270 ms | 9.9 s |
+| 256 | 15 | 155 ms | 10.9 s |
+| 128 | 24 | 99 ms | 13.9 s |
+| 64 | 34 | 69 ms | 19.1 s |
+| 32 | 41 | 59 ms | 32.5 s |
+
+The longest pauses at 128 were 160 to 300 ms. The steps change the rounding, so a prompt read beside writers can get a
+differently worded answer than alone. It does not predict text worse: after prompts of 8192 tokens, 6656 tokens cost 0.7013
+nats each with steps of 128 and 0.7020 with the usual ones.
 
 Reading, tokens/s (`vega-moe bench`), three cards:
 

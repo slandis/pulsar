@@ -79,6 +79,10 @@ enum Cmd {
         /// default --ctx smaller
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=16))]
         parallel: u8,
+        /// Prompt tokens read at a time while other requests are writing (a multiple of 16). Smaller: they are held up
+        /// less, and the prompt takes longer
+        #[arg(long, default_value_t = 128)]
+        shared_chunk: usize,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(short, long, default_value_t = 8080)]
@@ -234,14 +238,15 @@ fn defaults(g: &gguf::Gguf) -> sample::Params {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Serve { m, parallel, host, port, api_key } => {
+        Cmd::Serve { m, parallel, shared_chunk, host, port, api_key } => {
+            ensure!(shared_chunk >= 16 && shared_chunk % 16 == 0, "--shared-chunk must be a multiple of 16");
             let (g, e) = load(&m, parallel as usize)?;
             let (tok, template) = (tokenizer::Tokenizer::new(&g)?, chat::Template::new(g.str("tokenizer.chat_template")?)?);
             let key = api_key.or_else(|| std::env::var("VEGA_API_KEY").ok());
             let name = g.str("general.name").unwrap_or("model").to_string();
             let defaults = defaults(&g);
             drop(g); // unmaps the weights' files
-            server::serve(e, tok, template, server::Setup { addr: format!("{host}:{port}"), name, key, defaults })
+            server::serve(e, tok, template, server::Setup { addr: format!("{host}:{port}"), name, key, defaults, shared_chunk })
         }
         Cmd::Run { m, prompt, raw, n, temperature, effort, seed } => {
             let (g, mut e) = load(&m, 1)?;

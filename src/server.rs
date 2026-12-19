@@ -66,7 +66,7 @@ pub struct Stats {
 pub fn generate(e: &mut Engine, tok: &Tokenizer, prompt: &[i32], max: usize, params: Params, stop: &[String], mut emit: impl FnMut(String) -> bool) -> Result<Stats> {
     let mut a = Answer::begin(e, prompt.to_vec(), max, params, stop.to_vec())?;
     while a.take(e, tok, &mut emit)? {
-        a.run(e)?;
+        a.run(e, usize::MAX)?;
     }
     Ok(a.st)
 }
@@ -205,10 +205,13 @@ impl Answer {
         e.save()?;
         Ok(false)
     }
-    /// Starts the next pass: waits for it when there is no other request to turn to.
-    fn run(&mut self, e: &mut Engine) -> Result<()> {
-        if self.window.is_empty() {
-            let part = &self.prompt[self.read..(self.prompt.len() - 1).min(self.read + self.chunk)];
+    fn writing(&self) -> bool {
+        !self.window.is_empty()
+    }
+    /// Starts the next pass, over at most `step` tokens of the prompt: waits for it when there is no other request to turn to.
+    fn run(&mut self, e: &mut Engine, step: usize) -> Result<()> {
+        if !self.writing() {
+            let part = &self.prompt[self.read..(self.prompt.len() - 1).min(self.read + self.chunk.min(step))];
             self.read += part.len();
             return if e.alone { e.read_part(part) } else { e.launch(part, Want::Nothing) };
         }
@@ -222,7 +225,7 @@ impl Answer {
 
 /// The requests' passes follow each other through the cards, so that these work on different conversations at the same time.
 /// A turn: take the result of the oldest pass, give the last card its part of the next one, start a new pass.
-fn work(mut e: Engine, tok: Arc<Tokenizer>, jobs: mpsc::Receiver<Job>, waiting: Arc<AtomicUsize>, ending: Arc<AtomicBool>) {
+fn work(mut e: Engine, tok: Arc<Tokenizer>, shared_chunk: usize, jobs: mpsc::Receiver<Job>, waiting: Arc<AtomicUsize>, ending: Arc<AtomicBool>) {
     struct Active {
         slot: usize,
         answer: Answer,
@@ -275,7 +278,9 @@ fn work(mut e: Engine, tok: Arc<Tokenizer>, jobs: mpsc::Receiver<Job>, waiting: 
             }
             e.select(a.slot);
         }
-        match r.and_then(|more| if more { a.answer.run(&mut e).map(|_| true) } else { Ok(false) }) {
+        // others' next tokens wait behind this pass: a prompt is read in smaller steps while there are any
+        let step = if active.iter().any(|o| o.answer.writing()) { shared_chunk } else { usize::MAX };
+        match r.and_then(|more| if more { a.answer.run(&mut e, step).map(|_| true) } else { Ok(false) }) {
             Ok(true) => {
                 active.push_back(a);
                 continue;
@@ -577,6 +582,8 @@ pub struct Setup {
     pub name: String,
     pub key: Option<String>,
     pub defaults: Params,
+    /// prompt tokens read at a time while other requests are writing
+    pub shared_chunk: usize,
 }
 
 pub fn serve(e: Engine, tok: Tokenizer, template: Template, s: Setup) -> Result<()> {
@@ -587,7 +594,7 @@ pub fn serve(e: Engine, tok: Tokenizer, template: Template, s: Setup) -> Result<
     });
     let ending = Arc::new(AtomicBool::new(false));
     let flag = ending.clone();
-    let engine = std::thread::Builder::new().name("engine".into()).spawn(move || work(e, tok, rx, waiting, flag))?;
+    let engine = std::thread::Builder::new().name("engine".into()).spawn(move || work(e, tok, s.shared_chunk, rx, waiting, flag))?;
     let api = Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/v1/completions", post(complete))
