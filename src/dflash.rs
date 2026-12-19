@@ -160,6 +160,13 @@ impl Rings {
         let ring = || g.zeros(LAYERS * RING * 256 * 2);
         Ok(Rings { lo: 0, hi: 0, k: ring()?, v: ring()? })
     }
+    /// Becomes a copy of `of` as far as position `n`. What `of` has written since lies over its oldest positions, which its
+    /// `lo` has left behind.
+    pub fn copy(&mut self, g: &Gpu, of: &Rings, n: usize) -> Result<()> {
+        (self.lo, self.hi) = (of.lo, of.hi.min(n));
+        g.copy(self.k.ptr, of.k.ptr, of.k.bytes)?;
+        g.copy(self.v.ptr, of.v.ptr, of.v.bytes)
+    }
 }
 
 /// The drafter's memory, on the last card.

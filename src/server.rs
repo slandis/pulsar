@@ -1,6 +1,6 @@
 //! The OpenAI-compatible HTTP server. One thread owns the engine and works on several requests in turns.
 use crate::chat::{Parser, Piece, Template};
-use crate::engine::{Engine, WINDOW, Want};
+use crate::engine::{Engine, WINDOW, Want, same};
 use crate::sample::{Params, Sampler};
 use crate::tokenizer::{Detok, Tokenizer};
 use anyhow::{Result, ensure};
@@ -30,6 +30,8 @@ enum Msg {
 
 struct Job {
     prompt: Vec<i32>,
+    /// where the part ends that other conversations are likely to start with too: the tools and the system prompt
+    shared: usize,
     max_tokens: usize,
     params: Params,
     stop: Vec<String>,
@@ -64,12 +66,15 @@ pub struct Stats {
 }
 /// `emit` gets the text as it appears; false stops. `stop`: texts that end the answer and are not part of it.
 pub fn generate(e: &mut Engine, tok: &Tokenizer, prompt: &[i32], max: usize, params: Params, stop: &[String], mut emit: impl FnMut(String) -> bool) -> Result<Stats> {
-    let mut a = Answer::begin(e, prompt.to_vec(), max, params, stop.to_vec())?;
+    let mut a = Answer::begin(e, prompt.to_vec(), 0, max, params, stop.to_vec())?;
     while a.take(e, tok, &mut emit)? {
         a.run(e, usize::MAX)?;
     }
     Ok(a.st)
 }
+
+/// A shared beginning is worth a snapshot when it spares the next conversation at least this many tokens.
+const WORTH: usize = 256;
 
 /// A request being worked on. Its conversation must be the selected one in every call.
 struct Answer {
@@ -77,6 +82,8 @@ struct Answer {
     /// how much of it the engine has been given
     read: usize,
     chunk: usize,
+    /// where to keep the state for other conversations on the way, in order
+    marks: Vec<usize>,
     max: usize,
     stop: Vec<String>,
     sampler: Sampler,
@@ -92,17 +99,26 @@ struct Answer {
 }
 
 impl Answer {
-    fn begin(e: &mut Engine, prompt: Vec<i32>, max: usize, params: Params, stop: Vec<String>) -> Result<Self> {
+    fn begin(e: &mut Engine, prompt: Vec<i32>, shared: usize, max: usize, params: Params, stop: Vec<String>) -> Result<Self> {
         ensure!(!prompt.is_empty(), "the prompt is empty");
         ensure!(prompt.len() < e.max_ctx, "the prompt has {} tokens; the context holds {}", prompt.len(), e.max_ctx);
         let since = Instant::now();
+        // also where a conversation the cards hold went another way: a third may start the same
+        let common = e.common(&prompt);
         let cached = e.resume(&prompt)?;
+        let mut marks = vec![];
+        for m in [shared.min(common), shared.max(common)] {
+            if e.snapshots() > 0 && m >= marks.last().unwrap_or(&cached) + WORTH && m < prompt.len() - 1 {
+                marks.push(m);
+            }
+        }
         let rest = prompt.len() - 1 - cached;
         e.expect(rest);
         let sampler = Sampler::new(params);
         Ok(Answer {
             read: cached,
             chunk: e.chunk_for(rest),
+            marks,
             max: max.min(e.max_ctx - prompt.len()),
             stop,
             want: if sampler.greedy() { Want::Best } else { Want::Logits },
@@ -120,21 +136,26 @@ impl Answer {
     fn take(&mut self, e: &mut Engine, tok: &Tokenizer, emit: &mut dyn FnMut(String) -> bool) -> Result<bool> {
         e.land()?;
         let last = self.prompt.len() - 1;
-        if self.read < last {
-            if !emit(String::new()) {
-                self.st.finish = "stop";
-                return Ok(false);
+        if self.read < last && !emit(String::new()) {
+            self.st.finish = "stop";
+            return Ok(false);
+        }
+        while self.read < last {
+            if self.marks.first() == Some(&self.read) {
+                self.marks.remove(0);
+                e.save(true)?;
             }
-            if last - self.read >= 4 {
+            let to = self.upto();
+            if to - self.read >= 4 {
                 return Ok(true);
             }
-            e.read_part(&self.prompt[self.read..last])?;
-            self.read = last;
+            e.read_part(&self.prompt[self.read..to])?;
+            self.read = to;
         }
         if self.window.is_empty() {
             // the next turn's prompt has this one's as its start, but may word the answer differently: keep the state here
             if last > self.st.cached {
-                e.save()?;
+                e.save(false)?;
             }
             self.window = vec![self.prompt[last]];
             return Ok(true);
@@ -202,8 +223,27 @@ impl Answer {
         self.held.push_str(&self.detok.finish());
         emit(std::mem::take(&mut self.held));
         self.st.write_s = self.since.elapsed().as_secs_f64();
-        e.save()?;
+        e.save(false)?;
         Ok(false)
+    }
+    /// Where reading stops next.
+    fn upto(&self) -> usize {
+        self.marks.first().copied().unwrap_or(self.prompt.len() - 1)
+    }
+    /// Whether a request for `toks` had better wait: this one is reading a beginning they share, and will keep the state where
+    /// they part. `saved`: how much of `toks` need not be read as it is.
+    fn reads_for(&mut self, toks: &[i32], saved: usize) -> bool {
+        let last = self.prompt.len() - 1;
+        let part = same(&self.prompt, toks).min(last).min(toks.len() - 1);
+        if self.writing() || part < saved + WORTH || part < self.read {
+            return false;
+        }
+        let near = |m: &usize| *m <= part && part - m < WORTH;
+        if part < last && !self.marks.iter().any(near) {
+            let i = self.marks.partition_point(|m| *m < part);
+            self.marks.insert(i, part);
+        }
+        true
     }
     fn writing(&self) -> bool {
         !self.window.is_empty()
@@ -211,7 +251,7 @@ impl Answer {
     /// Starts the next pass, over at most `step` tokens of the prompt: waits for it when there is no other request to turn to.
     fn run(&mut self, e: &mut Engine, step: usize) -> Result<()> {
         if !self.writing() {
-            let part = &self.prompt[self.read..(self.prompt.len() - 1).min(self.read + self.chunk.min(step))];
+            let part = &self.prompt[self.read..self.upto().min(self.read + self.chunk.min(step))];
             self.read += part.len();
             return if e.alone { e.read_part(part) } else { e.launch(part, Want::Nothing) };
         }
@@ -244,17 +284,33 @@ fn work(mut e: Engine, tok: Arc<Tokenizer>, shared_chunk: usize, jobs: mpsc::Rec
     };
     let mut active: VecDeque<Active> = VecDeque::new();
     let mut free: Vec<usize> = (0..e.parallel()).collect();
+    let mut queue: VecDeque<Job> = VecDeque::new();
     loop {
-        while !free.is_empty() {
-            let j = if active.is_empty() { jobs.recv().ok() } else { jobs.try_recv().ok() };
-            let Some(j) = j else { break };
+        if active.is_empty() && queue.is_empty() {
+            let Ok(j) = jobs.recv() else { return }; // the server is gone
+            queue.push_back(j);
+        }
+        queue.extend(jobs.try_iter());
+        let mut i = 0;
+        while i < queue.len() && !free.is_empty() {
+            let toks = &queue[i].prompt;
+            if go(&queue[i].tx)
+                && e.snapshots() > 0
+                && !active.is_empty()
+                && let saved = e.saved(toks)
+                && active.iter_mut().any(|a| a.answer.reads_for(toks, saved))
+            {
+                i += 1;
+                continue;
+            }
+            let j = queue.remove(i).unwrap();
             if !go(&j.tx) {
                 waiting.fetch_sub(1, Ordering::Relaxed);
                 continue;
             }
             let slot = e.slot_for(&j.prompt, &free).unwrap();
             e.select(slot);
-            match Answer::begin(&mut e, j.prompt, j.max_tokens, j.params, j.stop) {
+            match Answer::begin(&mut e, j.prompt, j.shared, j.max_tokens, j.params, j.stop) {
                 Ok(answer) => {
                     free.retain(|s| *s != slot);
                     active.push_back(Active { slot, answer, tx: j.tx });
@@ -262,8 +318,7 @@ fn work(mut e: Engine, tok: Arc<Tokenizer>, shared_chunk: usize, jobs: mpsc::Rec
                 Err(x) => failed(&mut e, &j.tx, x),
             }
         }
-        // none left and none to come: the server is gone
-        let Some(mut a) = active.pop_front() else { return };
+        let Some(mut a) = active.pop_front() else { continue };
         e.alone = active.is_empty();
         e.select(a.slot);
         let r = a.answer.take(&mut e, &tok, &mut |s| go(&a.tx) && (s.is_empty() || a.tx.send(Msg::Text(s)).is_ok()));
@@ -360,7 +415,7 @@ impl App {
         }
         Ok(p)
     }
-    fn submit(&self, b: &Body, prompt: Vec<i32>) -> Result<UnboundedReceiver<Msg>, Fail> {
+    fn submit(&self, b: &Body, prompt: Vec<i32>, shared: usize) -> Result<UnboundedReceiver<Msg>, Fail> {
         let params = self.params(b)?;
         if prompt.is_empty() {
             return Err(bad("the prompt is empty"));
@@ -378,7 +433,7 @@ impl App {
         let max_tokens = b.max_completion_tokens.or(b.max_tokens).unwrap_or(usize::MAX);
         self.waiting.fetch_add(1, Ordering::Relaxed);
         self.jobs
-            .send(Job { prompt, max_tokens, params, stop, tx })
+            .send(Job { prompt, shared, max_tokens, params, stop, tx })
             .map_err(|_| Fail(StatusCode::INTERNAL_SERVER_ERROR, "the engine has stopped".into()))?;
         Ok(rx)
     }
@@ -413,7 +468,9 @@ async fn chat(State(app): State<Arc<App>>, Json(b): Json<Body>) -> Result<Respon
     }
     let text = app.template.render(&app.tok, messages, tools, effort.as_deref()).map_err(bad)?;
     let mut parser = Parser::new(text.trim_end().ends_with("<think>"), tools.cloned());
-    let mut rx = app.submit(&b, app.tok.encode(&text))?;
+    let (prompt, user) = (app.tok.encode(&text), app.tok.encode("<|im_start|>user"));
+    let shared = prompt.windows(user.len()).position(|w| w == user).unwrap_or(0);
+    let mut rx = app.submit(&b, prompt, shared)?;
     let (id, created, model) = (app.id("chatcmpl"), now(), app.name.clone());
     let call = |i: usize, name: String, arguments: String| json!({"index": i, "id": format!("call_{id}_{i}"), "type": "function", "function": {"name": name, "arguments": arguments}});
 
@@ -516,7 +573,7 @@ async fn complete(State(app): State<Arc<App>>, Json(b): Json<Body>) -> Result<Re
         Some(v) => serde_json::from_value::<Vec<i32>>(v.clone()).map_err(|_| bad("prompt must be one text or one list of token ids"))?,
         None => return Err(bad("prompt is missing")),
     };
-    let mut rx = app.submit(&b, prompt)?;
+    let mut rx = app.submit(&b, prompt, 0)?;
     let (id, created, model) = (app.id("cmpl"), now(), app.name.clone());
     let body = move |text: &str, finish: Value| json!({"id": id, "object": "text_completion", "created": created, "model": model, "choices": [{"index": 0, "text": text, "logprobs": null, "finish_reason": finish}]});
     if !b.stream {

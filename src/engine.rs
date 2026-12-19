@@ -294,8 +294,8 @@ struct Flight {
 
 /// A copy of the recurrent state after `pos` tokens, on the cards. K/V needs none: it is stored by position.
 struct Snapshot {
-    /// the conversation whose K/V it goes with
-    slot: usize,
+    /// other conversations are expected to start like this one up to here
+    shared: bool,
     bufs: Vec<Vec<Buf>>,
     tail: Tail,
     tokens: Vec<i32>,
@@ -364,6 +364,11 @@ pub enum Want {
     Nothing,
     Best,
     Logits,
+}
+
+/// How many tokens two texts have in common at their start.
+pub fn same(a: &[i32], b: &[i32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 /// Whether a conversation of `toks` can go on from the state after `known`.
@@ -494,14 +499,30 @@ impl Engine {
         swap(&mut self.tail, &mut p.tail);
         swap(&mut self.flight, &mut p.flight);
     }
-    /// Of the conversations in `free`, the one that knows most of how `toks` starts; else the one left alone longest.
+    /// The tokens conversation `slot` holds.
+    fn live_of(&self, slot: usize) -> &[i32] {
+        if slot == self.slot { &self.tokens } else { &self.parked.iter().find(|p| p.slot == slot).unwrap().tokens }
+    }
+    /// The conversation of `free` that `toks` goes on with; when it is a new one, the one left alone longest. A beginning that
+    /// is only shared does not count: `resume` copies it, and the conversation it came from can go on too.
     pub fn slot_for(&self, toks: &[i32], free: &[usize]) -> Option<usize> {
-        let knows = |slot: usize| {
-            let live = if slot == self.slot { &self.tokens } else { &self.parked.iter().find(|p| p.slot == slot).unwrap().tokens };
-            let own = live.len() < toks.len() && toks.starts_with(live);
-            self.known(slot, live, toks).map_or(0, |i| self.snaps[i].tokens.len()).max(if own { live.len() } else { 0 })
+        let own = |slot: usize| {
+            let live = self.live_of(slot);
+            let saved = self.snaps.iter().filter(|s| !s.shared && fits(&s.tokens, toks) && live.starts_with(&s.tokens)).map(|s| s.tokens.len()).max().unwrap_or(0);
+            if fits(live, toks) { live.len() } else { saved }
         };
-        free.iter().copied().max_by_key(|s| (knows(*s), std::cmp::Reverse(self.used[*s])))
+        free.iter().copied().max_by_key(|s| (own(*s), std::cmp::Reverse(self.used[*s])))
+    }
+    /// How many tokens at the start of `toks` some conversation holds, whether or not there is a state to go on from.
+    pub fn common(&self, toks: &[i32]) -> usize {
+        (0..self.used.len()).map(|s| same(self.live_of(s), toks)).max().unwrap_or(0)
+    }
+    /// How many of them need not be read, in any conversation.
+    pub fn saved(&self, toks: &[i32]) -> usize {
+        self.known(toks).map_or(0, |(i, _)| self.snaps[i].tokens.len())
+    }
+    pub fn snapshots(&self) -> usize {
+        self.snaps.len()
     }
     /// The chunk a prompt of n tokens is read in. Larger ones cost less a token, but the last card idles while the first
     /// chunk is on its way to it, and the first card while the last chunk is: the best size grows with the root of n.
@@ -881,18 +902,19 @@ impl Engine {
     // ------------------------------------------------------------ snapshots
     fn new_snapshot(&self) -> Result<Snapshot> {
         let bufs = self.cards.iter().map(|c| c.live(0).iter().map(|b| c.gpu.alloc(b.bytes)).collect()).collect::<Result<_>>()?;
-        Ok(Snapshot { slot: 0, bufs, tail: Tail::default(), tokens: vec![], used: 0 })
+        Ok(Snapshot { shared: false, bufs, tail: Tail::default(), tokens: vec![], used: 0 })
     }
-    /// Keeps the recurrent state as it is now, in place of the snapshot used longest ago.
-    pub fn save(&mut self) -> Result<()> {
+    /// Keeps the recurrent state as it is now, in place of a snapshot no conversation can use any more, else of the one used
+    /// longest ago. `shared`: other conversations are expected to start the same way.
+    pub fn save(&mut self, shared: bool) -> Result<()> {
         if self.tokens.is_empty() || self.snaps.is_empty() {
             return Ok(());
         }
         self.settle()?;
         self.clock += 1;
-        let i = match self.snaps.iter().position(|s| s.slot == self.slot && s.tokens == self.tokens) {
+        let i = match self.snaps.iter().position(|s| s.tokens == self.tokens) {
             Some(i) => i,
-            None => (0..self.snaps.len()).min_by_key(|i| self.snaps[*i].used).unwrap(),
+            None => (0..self.snaps.len()).min_by_key(|i| (self.holder(*i).is_some(), self.snaps[*i].used)).unwrap(),
         };
         let s = &mut self.snaps[i];
         for (c, dst) in self.cards.iter().zip(&s.bufs) {
@@ -901,29 +923,39 @@ impl Engine {
                 c.gpu.copy(d.ptr, b.ptr, b.bytes)?;
             }
         }
-        s.slot = self.slot;
+        s.shared = shared;
         s.tail = Tail { window: 0, ..self.tail };
         s.tokens.clone_from(&self.tokens);
         s.used = self.clock;
         Ok(())
     }
-    /// The longest snapshot of conversation `slot`, which holds the tokens `live`, that `toks` starts with. A snapshot's K/V is
-    /// only there while the live tokens still start with the snapshot's.
-    fn known(&self, slot: usize, live: &[i32], toks: &[i32]) -> Option<usize> {
-        (0..self.snaps.len())
-            .filter(|i| self.snaps[*i].slot == slot && fits(&self.snaps[*i].tokens, toks) && live.starts_with(&self.snaps[*i].tokens))
-            .max_by_key(|i| self.snaps[*i].tokens.len())
+    /// A conversation that has the K/V snapshot `i` goes with: its tokens still start with the snapshot's. The selected one
+    /// if it has.
+    fn holder(&self, i: usize) -> Option<usize> {
+        let t = &self.snaps[i].tokens;
+        std::iter::once(self.slot).chain(self.parked.iter().map(|p| p.slot)).find(|s| !t.is_empty() && self.live_of(*s).starts_with(t))
+    }
+    /// The longest usable snapshot that `toks` starts with, and the conversation that has its K/V.
+    fn known(&self, toks: &[i32]) -> Option<(usize, usize)> {
+        (0..self.snaps.len()).filter(|i| fits(&self.snaps[*i].tokens, toks)).filter_map(|i| Some((i, self.holder(i)?))).max_by_key(|(i, _)| self.snaps[*i].tokens.len())
     }
     /// Goes to the longest known state that `toks` starts with (leaving at least one token to run) and returns its
     /// length. K/V written past it is simply overwritten.
     pub fn resume(&mut self, toks: &[i32]) -> Result<usize> {
         self.flight = None;
-        let best = self.known(self.slot, &self.tokens, toks);
+        let best = self.known(toks);
         let live = fits(&self.tokens, toks).then_some(self.tokens.len()).unwrap_or(0);
+        self.clock += 1;
+        for s in self.snaps.iter_mut().filter(|s| s.shared && fits(&s.tokens, toks)) {
+            s.used = self.clock; // a beginning stays while conversations that have it go on
+        }
         match best {
-            Some(i) if self.snaps[i].tokens.len() > live => {
-                self.clock += 1;
+            Some((i, from)) if self.snaps[i].tokens.len() > live => {
                 self.snaps[i].used = self.clock;
+                let n = self.snaps[i].tokens.len();
+                if from != self.slot {
+                    self.copy_start(from, n)?;
+                }
                 let s = &self.snaps[i];
                 for (c, src) in self.cards.iter().zip(&s.bufs) {
                     c.gpu.bind()?;
@@ -931,16 +963,44 @@ impl Engine {
                         c.gpu.copy(d.ptr, b.ptr, b.bytes)?;
                     }
                 }
-                self.tokens.truncate(s.tokens.len());
+                self.tokens.clear();
+                self.tokens.extend_from_slice(&s.tokens);
                 self.tail = s.tail;
                 if let Some(m) = &mut self.cards.last_mut().unwrap().mtp {
-                    m.upto = m.upto.min(self.tokens.len());
+                    m.upto = m.upto.min(n);
                 }
             }
             _ if live > 0 => {}
             _ => self.reset()?,
         }
         Ok(self.tokens.len())
+    }
+    /// Copies what is stored by position of conversation `from`'s first `n` tokens into the selected one. A snapshot of them
+    /// exists, so every card has been given the passes that write them, and runs this after those.
+    fn copy_start(&mut self, from: usize, n: usize) -> Result<()> {
+        let ctx = self.max_ctx;
+        let p = self.parked.iter().find(|p| p.slot == from).unwrap();
+        for (c, q) in self.cards.iter_mut().zip(&p.parts) {
+            let g = &c.gpu;
+            g.bind()?;
+            let attn = |to: &Cache, of: &Cache| -> Result<()> {
+                if let (Cache::Attn { k, v, idx_raw, idx_pool }, Cache::Attn { k: k0, v: v0, idx_raw: r0, idx_pool: p0 }) = (to, of) {
+                    for (d, s) in [(k, k0), (v, v0), (idx_raw, r0), (idx_pool, p0)] {
+                        g.copy(d.ptr, s.ptr, s.bytes / ctx * n.next_multiple_of(4).min(ctx))?;
+                    }
+                }
+                Ok(())
+            };
+            c.caches.iter().zip(&q.caches).try_for_each(|(to, of)| attn(to, of))?;
+            if let (Some(m), Some((cache, _, upto))) = (&mut c.mtp, &q.mtp) {
+                attn(&m.cache, cache)?;
+                m.upto = *upto;
+            }
+            if let (Some(d), Some(r)) = (&mut c.dflash, &q.rings) {
+                d.rings.copy(g, r, n)?;
+            }
+        }
+        Ok(())
     }
 }
 

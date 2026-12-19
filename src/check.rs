@@ -233,7 +233,7 @@ pub fn paths(e: &mut Engine, text: &[i32], lengths: &[usize]) -> Result<()> {
     let full = logits(e, &p, true)?;
     e.reset()?;
     e.read(&p[..600], |_| true)?;
-    e.save()?;
+    e.save(false)?;
     e.read(&[11, 12, 13, 14, 15, 16, 17, 18, 19, 20], |_| true)?;
     let at = e.resume(&p)?;
     ensure!(at == 600, "resumed at {at}, expected 600");
@@ -398,7 +398,7 @@ pub fn windows(e: &mut Engine, text: &[i32], start: usize, n: usize) -> Result<(
         round += 1;
         if round % 13 == 9 && at < n {
             // away and back: the state must survive a snapshot taken right after a window
-            e.save()?;
+            e.save(false)?;
             e.read(&[7, 8, 9, 10, 11], |_| true)?;
             let to = e.resume(&p)?;
             ensure!(to == start + at, "came back to {to}, expected {}", start + at);

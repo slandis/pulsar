@@ -38,7 +38,13 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
   alone, but for the rounding of prompts read in smaller steps (below). Memory for every request is set aside at the start, which can shorten the default context. The experts are not
   split then unless `--split-from` is given: that would take most of the context and only helps while one request is
   alone. With DFlash 2 the last card gets two layers fewer, to make up for the drafter's time. A follow-up goes on from its
-  saved state, but a beginning shared by different requests, such as a system prompt, is read for each conversation.
+  saved state.
+- A beginning shared by different conversations is read once. The recurrent layers can only go on from a saved state, so
+  reading stops once to keep one where the system prompt and the tools end, and where the prompt parts from a conversation
+  the cards hold (which helps from the third such request on). Another conversation copies that state and the K/V up to it,
+  on the cards. Requests that arrive while such a beginning is being read wait for it. It is found as long as a snapshot
+  (`--snapshots`) and a conversation that starts with it remain, and from 256 shared tokens on. Text that changes early in
+  the system prompt, such as the time, prevents it.
 - Weights keep the GGUF's exact values, rearranged so that each lane of a wave owns a row (`src/pack.rs`, `kernels/common.h`).
 - The host picks 16 engram rows a token by hash and sends them to the first card.
 - Drafting: the model's own draft layer (MTP, on the last card) guesses up to 3 tokens ahead, and the model checks them in
@@ -126,6 +132,10 @@ speed and pauses are those during the reading, 74 tokens/s each without it:
 The longest pauses at 128 were 160 to 300 ms. The steps change the rounding, so a prompt read beside writers can get a
 differently worded answer than alone. It does not predict text worse: after prompts of 8192 tokens, 6656 tokens cost 0.7013
 nats each with steps of 128 and 0.7020 with the usual ones.
+
+Shared beginnings (`--parallel 4`, system prompts of about 10000 tokens, a different question each): the first request has its
+first text after 4.3 s, the next ones after 0.1 s instead of 4.3. Four at once have theirs after 4.8 s instead of 17 to 19,
+and all four answers of up to 60 tokens are done after 5.9 s instead of 19.7.
 
 Reading, tokens/s (`vega-moe bench`), three cards:
 
