@@ -39,6 +39,8 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
   split then unless `--split-from` is given: that would take most of the context and only helps while one request is
   alone. With DFlash 2 the last card gets two layers fewer, to make up for the drafter's time. A follow-up goes on from its
   saved state.
+- Several prompts are read one at a time, the one with the least left first, so that each gets its answer as early as possible
+  and writers are held up by one only. After waiting 30 s a prompt goes before shorter ones.
 - A beginning shared by different conversations is read once. The recurrent layers can only go on from a saved state, so
   reading stops once to keep one where the system prompt and the tools end, and where the prompt parts from a conversation
   the cards hold (which helps from the third such request on). Another conversation copies that state and the K/V up to it,
@@ -132,6 +134,11 @@ speed and pauses are those during the reading, 74 tokens/s each without it:
 The longest pauses at 128 were 160 to 300 ms. The steps change the rounding, so a prompt read beside writers can get a
 differently worded answer than alone. It does not predict text worse: after prompts of 8192 tokens, 6656 tokens cost 0.7013
 nats each with steps of 128 and 0.7020 with the usual ones.
+
+Several such prompts beside three writers (`--parallel 6`) leave these at 24 to 25 tokens/s each, as they are read one at a
+time: three have their first text after 14, 29 and 43 s. Taking turns they would all have it after 30 s, with the writers at
+12. Four without writers: 8, 16, 24 and 32 s. Against three clients that kept sending prompts of about 3000 tokens, a long
+one had its first text after 38 s, and after 70 s without the limit on waiting.
 
 Shared beginnings (`--parallel 4`, system prompts of about 10000 tokens, a different question each): the first request has its
 first text after 4.3 s, the next ones after 0.1 s instead of 4.3. Four at once have theirs after 4.8 s instead of 17 to 19,

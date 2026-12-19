@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
 
@@ -75,6 +75,8 @@ pub fn generate(e: &mut Engine, tok: &Tokenizer, prompt: &[i32], max: usize, par
 
 /// A shared beginning is worth a snapshot when it spares the next conversation at least this many tokens.
 const WORTH: usize = 256;
+/// A prompt that has waited this long to be read no longer lets shorter ones go first.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 /// A request being worked on. Its conversation must be the selected one in every call.
 struct Answer {
@@ -245,6 +247,12 @@ impl Answer {
         }
         true
     }
+    /// Prompts are read one at a time, the one with the smallest rank first: the least left to read, but after `PATIENCE` the
+    /// first come. None: it has been read.
+    fn rank(&self) -> Option<(bool, usize, Instant)> {
+        let waited = self.since.elapsed() > PATIENCE;
+        (!self.writing()).then(|| (!waited, if waited { 0 } else { self.prompt.len() - self.read }, self.since))
+    }
     fn writing(&self) -> bool {
         !self.window.is_empty()
     }
@@ -264,6 +272,7 @@ impl Answer {
 }
 
 /// The requests' passes follow each other through the cards, so that these work on different conversations at the same time.
+/// Of the prompts still to be read only one has turns, so that others' writing is not held up by several.
 /// A turn: take the result of the oldest pass, give the last card its part of the next one, start a new pass.
 fn work(mut e: Engine, tok: Arc<Tokenizer>, shared_chunk: usize, jobs: mpsc::Receiver<Job>, waiting: Arc<AtomicUsize>, ending: Arc<AtomicBool>) {
     struct Active {
@@ -319,15 +328,29 @@ fn work(mut e: Engine, tok: Arc<Tokenizer>, shared_chunk: usize, jobs: mpsc::Rec
             }
         }
         let Some(mut a) = active.pop_front() else { continue };
-        e.alone = active.is_empty();
+        let first = active.iter().chain([&a]).filter_map(|o| Some((o.answer.rank()?, o.slot))).min().map(|o| o.1);
+        let waits = |o: &Active| !o.answer.writing() && Some(o.slot) != first;
         e.select(a.slot);
+        if waits(&a) && go(&a.tx) {
+            // a shorter prompt may have come between two of its steps
+            match e.land() {
+                Ok(()) => active.push_back(a),
+                Err(x) => {
+                    failed(&mut e, &a.tx, x);
+                    free.push(a.slot);
+                }
+            }
+            continue;
+        }
+        e.alone = active.iter().all(waits);
         let r = a.answer.take(&mut e, &tok, &mut |s| go(&a.tx) && (s.is_empty() || a.tx.send(Msg::Text(s)).is_ok()));
         // the last card need not wait until the new pass is started
-        if let Some(n) = active.front() {
+        if let Some(at) = active.iter().position(|o| !waits(o)) {
+            let n = &active[at];
             e.select(n.slot);
             let ahead = e.approach();
             if let Err(x) = ahead {
-                let n = active.pop_front().unwrap();
+                let n = active.remove(at).unwrap();
                 failed(&mut e, &n.tx, x);
                 free.push(n.slot);
             }
