@@ -159,6 +159,8 @@ pub struct Gpu {
     pub name: String,
     pub bus: String,
     stream: Ptr,
+    /// A second stream, for copies beside the first one's work; see `open_side`.
+    side: Ptr,
     module: Ptr,
     funcs: RefCell<HashMap<String, usize>>,
 }
@@ -180,7 +182,7 @@ impl Gpu {
             ck(e, &format!("loading the gfx900 kernels on device {dev} ({name}); is it a gfx900 card?"))?;
             ck(hipStreamCreateWithFlags(&mut stream, 1), "hipStreamCreate")?; // 1: non-blocking
         }
-        Ok(Self { dev, name, bus, stream, module, funcs: Default::default() })
+        Ok(Self { dev, name, bus, stream, side: null_mut(), module, funcs: Default::default() })
     }
     /// Makes this card current for the calling thread: before allocations and launches.
     pub fn bind(&self) -> Result<()> {
@@ -229,6 +231,20 @@ impl Gpu {
         }
         ck(unsafe { hipStreamCreateWithFlags(&mut s, 1) }, "hipStreamCreate")?;
         ck(unsafe { hipStreamDestroy(std::mem::replace(&mut self.stream, s)) }, "hipStreamDestroy")
+    }
+    /// Gives the card its second stream. After `loaded`.
+    pub fn open_side(&mut self) -> Result<()> {
+        self.bind()?;
+        ck(unsafe { hipStreamCreateWithFlags(&mut self.side, 1) }, "hipStreamCreate")
+    }
+    /// The second stream's later work waits for the first one's work so far. `e` is free again once both have passed.
+    pub fn side_after(&self, e: &Event) -> Result<()> {
+        self.record(e)?;
+        ck(unsafe { hipStreamWaitEvent(self.side, e.0, 0) }, "hipStreamWaitEvent")
+    }
+    /// Records the second stream's work so far, for `after`.
+    pub fn record_side(&self, e: &Event) -> Result<()> {
+        ck(unsafe { hipEventRecord(e.0, self.side) }, "hipEventRecord")
     }
     /// `put` from `Pinned` memory, by a kernel: for what every pass does, see `loaded`.
     pub fn send<T: Copy>(&self, dst: u64, src: &[T]) -> Result<()> {
@@ -283,6 +299,13 @@ impl Gpu {
     }
     /// Launches `name` over `grid` blocks of `block` threads. Use the `launch!` macro.
     pub fn launch_raw(&self, name: &str, grid: (usize, usize), block: usize, args: &mut [u64]) -> Result<()> {
+        self.launch_on(self.stream, name, grid, block, args)
+    }
+    /// The same on the second stream.
+    pub fn launch_side(&self, name: &str, grid: (usize, usize), block: usize, args: &mut [u64]) -> Result<()> {
+        self.launch_on(self.side, name, grid, block, args)
+    }
+    fn launch_on(&self, stream: Ptr, name: &str, grid: (usize, usize), block: usize, args: &mut [u64]) -> Result<()> {
         let f = self.func(name)?;
         let mut ptrs = [null_mut::<c_void>(); 16];
         for (p, a) in ptrs.iter_mut().zip(args.iter_mut()) {
@@ -291,7 +314,7 @@ impl Gpu {
         let t0 = PROFILE.as_ref().map(|_| Instant::now());
         let e = unsafe {
             hipModuleLaunchKernel(
-                f, grid.0 as c_uint, grid.1 as c_uint, 1, block as c_uint, 1, 1, 0, self.stream,
+                f, grid.0 as c_uint, grid.1 as c_uint, 1, block as c_uint, 1, 1, 0, stream,
                 ptrs.as_mut_ptr(), null_mut(),
             )
         };
@@ -299,7 +322,7 @@ impl Gpu {
             ck(e, &format!("launching {name}"))?;
         }
         if let (Some(p), Some(t0)) = (&*PROFILE, t0) {
-            self.sync()?;
+            ck(unsafe { hipStreamSynchronize(stream) }, "hipStreamSynchronize")?;
             let mut p = p.lock().unwrap();
             let x = p.entry(name.to_string()).or_default();
             *x = (x.0 + t0.elapsed().as_secs_f64(), x.1 + 1);
@@ -310,6 +333,10 @@ impl Gpu {
 impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
+            if !self.side.is_null() {
+                hipStreamSynchronize(self.side);
+                hipStreamDestroy(self.side);
+            }
             hipStreamSynchronize(self.stream);
             hipStreamDestroy(self.stream);
         }

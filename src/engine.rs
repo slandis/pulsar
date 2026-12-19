@@ -5,9 +5,9 @@
 use crate::dflash::{self, Dflash};
 use crate::engram::Tables;
 use crate::gguf::Gguf;
-use crate::hip::{Buf, Event, Gpu, Pinned};
+use crate::hip::{Arg, Buf, Event, Gpu, Pinned};
 use crate::launch;
-use crate::model::{self, Attn, Config, Gdn, Hc, Layer, Loaded, Mat, Mixer, Moe, Ple, Share, geo};
+use crate::model::{self, Attn, Config, Gdn, Hc, Home, Layer, Loaded, Mat, Mixer, Moe, Ple, Share, geo};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -17,6 +17,7 @@ const INBOX: usize = 2; // chunks of one conversation that can wait between two 
 const FEED: usize = 3; // chunks of host input in flight
 const ATTN_PARTS: usize = 16;
 const CHUNK_ROOT: f32 = 32.0; // tokens: see `chunk_for`
+const CHUNK_ROOT_HOMED: f32 = 80.0; // where experts are copied from system RAM: larger chunks share more copies
 const MTP_FEED: usize = 6; // the same for the draft layer, whose card runs behind the first
 
 /// The most tokens one window takes: the current one and its drafts.
@@ -27,6 +28,8 @@ pub const CHAIN: usize = 3;
 const SPARE: usize = 300 << 20;
 /// Blocks that copy experts from system RAM.
 const FETCHERS: usize = 256;
+/// The same for copies beside other work: more of them hold that work up, as it shares their compute units' way to memory.
+const SIDE_FETCHERS: usize = 8;
 /// The kernels' width for a window of n tokens.
 fn width(n: usize) -> usize {
     if n <= 4 { 4 } else { 8 }
@@ -93,6 +96,8 @@ struct Scratch {
     sel: Buf,
     /// the picks' slots, for experts that take turns on the card
     place: Buf,
+    /// Between the card's two streams, see `moe_many`.
+    turns: Vec<Event>,
     wsel: Buf,
     moe_h: Buf,
     rows4: Buf,
@@ -421,6 +426,9 @@ impl Engine {
         let mut cards = loaded.into_iter().enumerate().map(|(i, l)| Card::new(l, &cfg, i == 0, max_ctx, opt.chunk, opt.parallel, &tables)).collect::<Result<Vec<_>>>()?;
         for c in &mut cards {
             c.gpu.loaded(opt.low_cpu)?;
+            if geo().flash {
+                c.gpu.open_side()?;
+            }
         }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(opt.threads).thread_name(|i| format!("input {i}")).build()?;
         let mut e = Engine { cfg, pool, max_ctx, chunk: opt.chunk, drafts: opt.drafts, draft_min: opt.draft_min, draft_gain: opt.draft_gain, lookup: opt.lookup, block_from: opt.block_from, tap_from: 0, split_from: opt.split_from, exchange, cards, tables, tokens: vec![], flip: 0, tail: Tail::default(), seq: 0, slot: 0, parked: vec![], flight: None, used: vec![0; opt.parallel], alone: true, snaps: vec![], clock: 0 };
@@ -561,7 +569,8 @@ impl Engine {
         if waits == 0 {
             return self.chunk;
         }
-        let best = (CHUNK_ROOT * n as f32 / waits as f32).sqrt() as usize;
+        let root = if geo().flash { CHUNK_ROOT_HOMED } else { CHUNK_ROOT };
+        let best = (root * n as f32 / waits as f32).sqrt() as usize;
         best.next_multiple_of(16).clamp(64.min(self.chunk), self.chunk)
     }
     /// Reads `toks` without producing logits. `progress(done)` after each chunk is handed out; false stops.
@@ -1081,7 +1090,8 @@ impl Card {
             idx_sel: f(512)?,
             rlog: f(geo().n / 512 * z.router_rows())?,
             sel: f(z.topk)?,
-            place: f(if z.flash { z.topk } else { 1 })?,
+            place: f(if z.flash { 4 * z.topk } else { 1 })?, // ROUNDS + 1 of kernels/cache.h
+            turns: (0..if z.flash { 4 } else { 0 }).map(|_| g.event()).collect::<Result<_>>()?,
             wsel: f(z.topk + 1)?,
             rows4: g.alloc(WINDOW * geo().n * F)?,
             moe_h: g.alloc(jobs * geo().ff * 16 * F)?,
@@ -1167,12 +1177,12 @@ impl Card {
             h.slots = slots;
             let (gb, db) = (slots * h.gw * 4, slots * h.dw * 4);
             (w.gate.buf, w.up.buf, w.down.buf) = (g.alloc(gb)?, g.alloc(gb)?, g.alloc(db)?);
-            let mut books = vec![0i32; 4 + 5 * z.experts];
+            let mut books = vec![0i32; 4 + 8 * z.experts]; // see kernels/cache.h
             books[4..][..z.experts].fill(-1); // no expert has a slot,
-            books[4 + 2 * z.experts..][..z.experts].fill(-1); // no slot an expert
+            books[4 + 3 * z.experts..][..z.experts].fill(-1); // no slot an expert
             h.books = g.upload(&books)?;
             let p = Pass { g, sc: &self.sc, t: warm / z.topk, tb: 1, tbs: 1, pos: 0 };
-            p.fetch(w, 0)?;
+            p.fetch(w)?;
         }
         eprintln!("card {}: room for {slots} of each layer's {} experts", g.dev, z.experts);
         Ok(())
@@ -1485,18 +1495,26 @@ impl Pass<'_> {
         Ok(())
     }
     /// For experts that take turns on the card: copies those of the pass's picks that have no slot, and returns where every pick's
-    /// expert is. Picks beyond what the slots hold get theirs in the next round.
-    fn fetch(&self, w: &Moe, round: usize) -> Result<u64> {
-        let (Some(h), s) = (&w.home, self.sc) else { return Ok(self.sc.sel.ptr) };
-        launch!(self.g, "cache_plan", (1, 1), geo().experts; &s.sel, &s.place, &h.books, h.slots, self.t * geo().topk, round)?;
-        launch!(self.g, "cache_fetch", (FETCHERS, 1), 256; &h.books, h.ram.as_ptr() as u64, &w.gate.buf, &w.up.buf, &w.down.buf, h.gw, h.dw)?;
-        Ok(s.place.ptr)
+    /// expert is. For passes of few tokens, whose picks the slots hold at once.
+    fn fetch(&self, w: &Moe) -> Result<u64> {
+        let Some(h) = &w.home else { return Ok(self.sc.sel.ptr) };
+        self.plan(h, 0, false)?;
+        self.copies(w, h, 0, false)?;
+        Ok(self.sc.place.ptr)
+    }
+    fn plan(&self, h: &Home, round: usize, split: bool) -> Result<()> {
+        launch!(self.g, "cache_plan", (1, 1), geo().experts; &self.sc.sel, &self.sc.place, &h.books, h.slots, self.t * geo().topk, round, split as i32)
+    }
+    /// The copies of a round, on the second stream with `side`.
+    fn copies(&self, w: &Moe, h: &Home, round: usize, side: bool) -> Result<()> {
+        let a = &mut [(&h.books).raw(), h.ram.as_ptr() as u64, (&w.gate.buf).raw(), (&w.up.buf).raw(), (&w.down.buf).raw(), h.gw.raw(), h.dw.raw(), round.raw()];
+        if side { self.g.launch_side("cache_fetch", (SIDE_FETCHERS, 1), 256, a) } else { self.g.launch_raw("cache_fetch", (FETCHERS, 1), 256, a) }
     }
     /// On all cards with `team`.
     fn moe_few(&self, w: &Moe, layer: usize, team: Option<&Team>) -> Result<()> {
         let (s, t, tb) = (self.sc, self.t, self.tb);
         self.route(w)?;
-        let sel = self.fetch(w, 0)?;
+        let sel = self.fetch(w)?;
         let (picks, frg, ng, gub) = (geo().topk + 1, geo().ff / 64, geo().n / 64, geo().n / 4);
         let sh_up = w.sh_gu.buf.ptr + w.sh_up_off;
         if tb > 1 {
@@ -1538,13 +1556,36 @@ impl Pass<'_> {
         // `route` has left `mixed` in 16 bits
         let (js, hs) = (s.jx.ptr + (jobs * geo().n * 16 * 2) as u64, s.moe_h.ptr + (jobs * geo().ff * 16 * 2) as u64);
         launch!(self.g, "to_rows16", (ng, self.tbs), 64; &s.xh, &s.rows, geo().n)?;
-        for round in 0..if w.home.is_some() { 2 } else { 1 } {
-            let sel = self.fetch(w, round)?;
+        // the work of the picks `sel` has a place for
+        let work = |sel: u64| -> Result<()> {
             launch!(self.g, "moe_jobs", (1, 1), geo().experts; sel, t, &s.njobs, &s.jexp, &s.jpair)?;
             launch!(self.g, "moe_gather", (ng, jobs), 64; &s.rows, &s.xs, &s.njobs, &s.jpair, &s.jx, js)?;
             launch!(self.g, &format!("moe_gu16_{}", w.gate.ty), (frg, jobs), 256; &w.gate.buf, &w.up.buf, &s.njobs, &s.jexp, &s.jpair, &s.jx, js, &s.moe_h, hs)?;
-            launch!(self.g, &format!("moe_down16_{}", w.down.ty), (ng, jobs), 64; &w.down.buf, &s.njobs, &s.jexp, &s.jpair, &s.moe_h, hs, &s.jy)?;
+            launch!(self.g, &format!("moe_down16_{}", w.down.ty), (ng, jobs), 64; &w.down.buf, &s.njobs, &s.jexp, &s.jpair, &s.moe_h, hs, &s.jy)
+        };
+        if let Some(h) = &w.home {
+            // the second stream copies experts while this one works on those that are here: see kernels/cache.h
+            let (g, e, at) = (self.g, &s.turns, |k: usize| s.place.ptr + (k * picks * F) as u64);
+            self.plan(h, 0, true)?;
+            g.side_after(&e[0])?;
+            self.copies(w, h, 0, true)?;
+            g.record_side(&e[1])?;
+            work(at(0))?;
+            self.plan(h, 1, true)?;
+            g.side_after(&e[2])?;
+            self.copies(w, h, 1, true)?;
+            g.record_side(&e[3])?;
+            g.after(&e[1])?;
+            work(at(1))?;
+            g.after(&e[3])?;
+            work(at(2))?;
+            self.plan(h, 2, true)?;
+            self.copies(w, h, 2, false)?;
+            work(at(3))?;
+        } else {
+            work(s.sel.ptr)?;
         }
+        // last, as it takes the place of `mixed` in 16 bits
         let h = s.sh_gu.f(self.tbs * 16 * 2 * geo().ff);
         self.mm_same(&w.sh_gu, s.mixed.ptr, s.sh_gu.ptr)?;
         launch!(self.g, "swiglu16", (frg, self.tbs), 64; &s.sh_gu, h)?;

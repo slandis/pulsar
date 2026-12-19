@@ -32,9 +32,11 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
   is read the cards overlap on successive chunks; a single token passes through them in turn.
 - Qwen3.8-Flash-Next: all 512 experts of every layer (56 GiB in the UD-IQ4_XS file) are kept in pinned system RAM, and every
   layer has room for some of them on its card, about 60% with 3 cards. A kernel compares the router's picks with what is there,
-  gives the missing ones the places of those unused for longest, and another copies them from system RAM (`kernels/cache.h`).
-  The CPU takes no part, so passes are still handed out ahead. A prompt step that picks more experts than there are places
-  does its work in two rounds, for which the places must hold half of the experts. They get the memory that is left after
+  gives the missing ones the places of those picked least of late, and another copies them from system RAM (`kernels/cache.h`).
+  The CPU takes no part, so passes are still handed out ahead. While a prompt is read, a second stream does the copying and the
+  card meanwhile works on the experts it has, which are those of more than 9 in 10 picks. Only 8 blocks copy then: more of them
+  hold the other work up until nothing is gained. A prompt step that picks more experts than there are places does its work in
+  rounds, for which the places must hold half of the experts. They get the memory that is left after
   everything else: a longer `--ctx`, `--parallel` and `--snapshots` take from them. The kernels are compiled once for each
   model's sizes, and the model chooses at load (`Geo` in `src/model.rs`). Its experts are not split between the cards.
 - The kernel moving or unmapping memory that the cards can reach makes the driver stop all their queues, for up to seconds. So
@@ -206,8 +208,8 @@ tokens/s, up to 256 tokens a prompt (`vega-moe drafts`):
 | quotes from a document | 31 | 54 | 52 |
 | **repeating text, all** | 33 | 63 | 62 |
 
-DFlash 2 is no faster overall here, and the draft layer's Q8_0 file no better than Q4_K_M. Single runs. Reading takes 309, 702
-and 763 tokens/s for prompts of 128, 1024 and 4096 tokens. With `--parallel 4` (18432 tokens of context each) one request
+DFlash 2 is no faster overall here, and the draft layer's Q8_0 file no better than Q4_K_M. Single runs. Reading takes about
+610, 750, 830 and 900 tokens/s for prompts of 512, 1024, 2048 and 5120 tokens of real text. With `--parallel 4` (18432 tokens of context each) one request
 alone writes 47 tokens/s, two together 77 and four 115. Loading takes about a minute.
 
 Greedy answers against llama.cpp on the CPU: the same to the last token after prompts of 1496 and 5550 tokens; three short
