@@ -236,6 +236,7 @@ struct Card {
 pub struct MoeTap {
     pub token: usize,
     pub layer: usize,
+    /// The picks; where the cards share a window's experts out, only this card's own, and -1.
     pub sel: Vec<i32>,
     pub router: Vec<f32>,
     pub input: Vec<f32>,
@@ -1221,7 +1222,6 @@ impl Card {
         let p = Pass { g: &self.gpu, sc: &self.sc, t, tb, tbs: t.div_ceil(tb), pos };
         for (l, cache) in self.layers.iter().zip(&self.caches) {
             let tap = taps.and_then(|m| Some((m, m.w.layers.iter().position(|i| *i == l.index)?)));
-            let team = team.filter(|_| self.tap.borrow().is_none());
             p.layer(l, cache, mode, self.ple.as_ref(), flip, tail, tap, team)?;
             mode = 1;
             if let Some(tap) = self.tap.borrow_mut().as_mut() {

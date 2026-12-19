@@ -51,7 +51,7 @@ struct ModelArgs {
     /// Conversation states kept on the cards so that follow-up prompts are not read again
     #[arg(long, default_value_t = 8)]
     snapshots: usize,
-    /// Tokens guessed ahead with the model's draft layer, 0 to 3. Answers stay the same; 0 leaves the layer out
+    /// Tokens guessed ahead with the model's draft layer, 0 to 3. Answers stay the same, except where rounding decides a near tie; 0 leaves the layer out
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(0..=3))]
     drafts: u8,
     /// Guess on only while the chance that every guess is right is at least this

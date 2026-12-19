@@ -1,5 +1,5 @@
 //! Checks of the engine against independent references, and its benchmark.
-use crate::engine::{Engine, Want};
+use crate::engine::{Engine, MoeTap, Want};
 use crate::gguf::{Gguf, Ty};
 use crate::hip::Gpu;
 use crate::model::geo;
@@ -326,6 +326,23 @@ pub fn paths(e: &mut Engine, text: &[i32], lengths: &[usize]) -> Result<()> {
     Ok(())
 }
 
+/// How far apart two vectors are, as a share of the first one's length.
+fn rel(a: &[f32], b: &[f32]) -> f64 {
+    let d: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+    (d / a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().max(1e-30)).sqrt()
+}
+
+/// The experts with the best router logits, and by how much the last of them leads the next.
+fn choice(router: &[f32]) -> (Vec<usize>, f32) {
+    let mut v: Vec<usize> = (0..router.len()).collect();
+    v.sort_by(|i, j| router[*j].total_cmp(&router[*i]));
+    let k = geo().topk;
+    let lead = router[v[k - 1]] - router[v[k]];
+    v.truncate(k);
+    v.sort();
+    (v, lead)
+}
+
 /// Why two reads of the same tokens part ways. Where both paths pick the same experts their outputs must agree as well
 /// as their inputs do; where they pick different ones, the router logits of the last one picked and the next must be as good as tied.
 fn explain(e: &mut Engine, p: &[i32]) -> Result<()> {
@@ -337,10 +354,6 @@ fn explain(e: &mut Engine, p: &[i32]) -> Result<()> {
         t.sort_by_key(|t| (t.layer, t.token));
         runs.push(t);
     }
-    let rel = |a: &[f32], b: &[f32]| {
-        let d: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
-        (d / a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().max(1e-30)).sqrt()
-    };
     let (mut flips, mut same, mut worst_gain, mut first) = (0, 0, 0f64, vec![]);
     ensure!(runs[0].len() == runs[1].len());
     for (a, b) in runs[0].iter().zip(&runs[1]) {
@@ -356,14 +369,9 @@ fn explain(e: &mut Engine, p: &[i32]) -> Result<()> {
         } else {
             flips += 1;
             if first.len() < 4 {
-                let gap = |r: &[f32]| {
-                    let mut v = r.to_vec();
-                    v.sort_by(|x, y| y.total_cmp(x));
-                    v[geo().topk - 1] - v[geo().topk]
-                };
                 first.push(format!(
                     "    layer {} token {}: experts differ, router logits of the last pick and the next {:.1e} / {:.1e} apart, inputs {input:.1e} apart",
-                    a.layer, a.token, gap(&a.router), gap(&b.router)
+                    a.layer, a.token, choice(&a.router).1, choice(&b.router).1
                 ));
             }
         }
@@ -415,21 +423,71 @@ pub fn speed(gpu: &Gpu) -> Result<()> {
     Ok(())
 }
 
-/// Windows of drafts against the one-token path: some drafts are the text's own next tokens, the rest wrong; the wrong ones
-/// are taken back. Every row that counts must predict what the one-token path predicts there.
-pub fn windows(e: &mut Engine, text: &[i32], start: usize, n: usize) -> Result<()> {
-    let p: Vec<i32> = text.iter().cycle().take(start + n).copied().collect();
+/// The logits of `p` from `start` on, a token at a time. `tap`: records the expert steps of these tokens.
+fn by_steps(e: &mut Engine, p: &[i32], start: usize, tap: bool) -> Result<Vec<Vec<f32>>> {
     e.reset()?;
     e.read(&p[..start], |_| true)?;
-    let mut want = vec![];
-    for t in &p[start..] {
-        e.step(*t, Want::Logits)?;
-        want.push(e.logits(0).to_vec());
+    if tap {
+        e.sync()?;
+        e.tap(true);
     }
-    // The yardstick: how far apart two correct runs are when only the rounding differs. The same single steps, after the
-    // beginning has been read a token at a time instead of in chunks.
+    p[start..].iter().map(|t| e.step(*t, Want::Logits).map(|_| e.logits(0).to_vec())).collect()
+}
+
+/// The same in windows of drafts: some are the text's own next tokens, the rest wrong; the wrong ones are taken back.
+fn by_windows(e: &mut Engine, p: &[i32], start: usize, tap: bool) -> Result<Vec<Vec<f32>>> {
+    e.reset()?;
+    e.read(&p[..start], |_| true)?;
+    if tap {
+        e.sync()?;
+        e.tap(true);
+    }
+    let (n, mut round, mut out) = (p.len() - start, 0usize, vec![]);
+    while out.len() < n {
+        // lengths 1 to 8, every count of right drafts in each; now and then a plain step, a draft, a save
+        let at = start + out.len();
+        let len = (1 + round % 8).min(p.len() - at);
+        let right = (round / 8 % 8 + 1).min(len);
+        let mut w = p[at..][..len].to_vec();
+        w[right..].iter_mut().for_each(|t| *t = (*t + 4321) % 90000);
+        if round % 7 == 3 {
+            e.draft(p[at], 3, 0.0, 0.0, &[])?;
+        }
+        let plain = round % 11 == 5;
+        if plain {
+            e.step(w[0], Want::Logits)?;
+        } else {
+            e.window(&w, Want::Logits)?;
+        }
+        let right = if plain { 1 } else { right };
+        for i in 0..right {
+            let l = e.logits(i);
+            ensure!(l[e.best(i) as usize] == l.iter().copied().fold(f32::MIN, f32::max), "the GPU's best token is not its logits' best");
+            out.push(l.to_vec());
+        }
+        if !plain {
+            e.keep(right)?;
+        }
+        round += 1;
+        if round % 13 == 9 && out.len() < n {
+            // away and back: the state must survive a snapshot taken right after a window
+            e.save(false)?;
+            e.read(&[7, 8, 9, 10, 11], |_| true)?;
+            let to = e.resume(p)?;
+            ensure!(to == start + out.len(), "came back to {to}, expected {}", start + out.len());
+        }
+    }
+    Ok(out)
+}
+
+/// Windows of drafts against the one-token path. Every row that counts must predict what the one-token path predicts there.
+pub fn windows(e: &mut Engine, text: &[i32], start: usize, n: usize) -> Result<()> {
+    let p: Vec<i32> = text.iter().cycle().take(start + n).copied().collect();
+    let want = by_steps(e, &p, start, false)?;
     let top = |v: &[f32]| (0..v.len()).max_by(|i, j| v[*i].total_cmp(&v[*j])).unwrap();
-    let summary = |name: &str, d: &[(f64, f32)], n: usize| {
+    // KL, and by how much the first prefers its best token over the second's when they differ
+    let summary = |name: &str, got: &[Vec<f32>]| {
+        let d: Vec<(f64, f32)> = want.iter().zip(got).map(|(a, b)| (kl(a, b), a[top(a)] - a[top(b)])).collect();
         let mut k: Vec<f64> = d.iter().map(|x| x.0).collect();
         k.sort_by(f64::total_cmp);
         let q = |f: f64| k[((k.len() - 1) as f64 * f) as usize];
@@ -438,56 +496,57 @@ pub fn windows(e: &mut Engine, text: &[i32], start: usize, n: usize) -> Result<(
         println!("{name}, {n} tokens after {start}: KL median {:.1e}, 90 % {:.1e}, 99 % {:.1e}, largest {:.1e}; another best token {} times (at most {gap:.2} logits apart)", q(0.5), q(0.9), q(0.99), q(1.0), flips.len());
         (q(0.5), q(0.9))
     };
-    // KL, and by how much `a` prefers its best token over `b`'s when they differ
-    let against = |a: &[f32], b: &[f32]| (kl(a, b), a[top(a)] - a[top(b)]);
+    // The yardstick: how far apart two correct runs are when only the rounding differs. The same single steps, after the
+    // beginning has been read a token at a time instead of in chunks.
     e.reset()?;
     for t in &p[..start] {
         e.step(*t, Want::Nothing)?;
     }
-    let mut yard = vec![];
-    for (i, t) in p[start..].iter().enumerate() {
-        e.step(*t, Want::Logits)?;
-        yard.push(against(&want[i], e.logits(0)));
+    let yard = p[start..].iter().map(|t| e.step(*t, Want::Logits).map(|_| e.logits(0).to_vec())).collect::<Result<Vec<_>>>()?;
+    summary("  yardstick", &yard);
+    let got = by_windows(e, &p, start, false)?;
+    let (half, most) = summary("  windows  ", &got);
+    if half < 1e-4 && most < 1e-2 {
+        return Ok(());
     }
-    summary("  yardstick", &yard, n);
-    e.reset()?;
-    e.read(&p[..start], |_| true)?;
-    let (mut at, mut round, mut diffs) = (0, 0usize, vec![]);
-    while at < n {
-        // lengths 1 to 8, every count of right drafts in each; now and then a plain step, a draft, a save
-        let len = (1 + round % 8).min(n - at);
-        let right = (round / 8 % 8 + 1).min(len);
-        let mut w = p[start + at..][..len].to_vec();
-        w[right..].iter_mut().for_each(|t| *t = (*t + 4321) % 90000);
-        if round % 7 == 3 {
-            e.draft(p[start + at], 3, 0.0, 0.0, &[])?;
+    judge(e, &p, start, &want, &got).context("windows do not predict what single tokens do")
+}
+
+/// Whether rounding alone has parted windows from single steps. It may where two experts' router logits are as good as tied:
+/// from there on the runs differ, in some texts a lot. Without such a tie nothing may part them. Runs both again and looks
+/// at every expert step by itself.
+fn judge(e: &mut Engine, p: &[i32], start: usize, want: &[Vec<f32>], got: &[Vec<f32>]) -> Result<()> {
+    let mut taps = vec![];
+    for (run, before) in [(by_steps as fn(&mut Engine, &[i32], usize, bool) -> _, want), (by_windows, got)] {
+        let again: Result<Vec<Vec<f32>>> = run(e, p, start, true);
+        // by token and layer; what was recorded last is what counts, after wrong drafts and the way back from a snapshot
+        let t: BTreeMap<(usize, usize), MoeTap> = e.tap(false).into_iter().map(|t| ((t.token, t.layer), t)).collect();
+        ensure!(again? == before, "the same run gave other logits");
+        taps.push(t);
+    }
+    let (mut close, mut ties, mut first) = (0, 0, None);
+    for (at, a) in &taps[0] {
+        let b = taps[1].get(at).context("a step of the windows was not recorded")?;
+        let (input, output) = (rel(&a.input, &b.input), rel(&a.output, &b.output));
+        let ((x, u), (y, v)) = (choice(&a.router), choice(&b.router));
+        let noise = a.router.iter().zip(&b.router).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let place = format!("layer {} token {}, inputs {input:.1e} apart", at.1, at.0);
+        // what comes before a tie must not part by more than rounding grows to within a token's layers
+        ensure!(first.is_some() || input < 1e-2, "{place}, and no tie before");
+        if input < 1e-4 {
+            close += 1;
+            ensure!(x != y || output < 1e-3, "{place}: the same experts, but outputs {output:.1e} apart");
+            ensure!(x == y || u.min(v) <= 2.0 * noise, "{place}: other experts without a tie, the last pick leads by {u:.1e} / {v:.1e}, the router logits differ by {noise:.1e}");
         }
-        if round % 11 == 5 {
-            e.step(w[0], Want::Logits)?;
-        } else {
-            e.window(&w, Want::Logits)?;
-        }
-        let right = if round % 11 == 5 { 1 } else { right };
-        for i in 0..right {
-            let (a, b) = (&want[at + i], e.logits(i));
-            ensure!(e.best(i) == top(b) as i32, "the GPU's best token is not its logits' best");
-            diffs.push(against(a, b));
-        }
-        if round % 11 != 5 {
-            e.keep(right)?;
-        }
-        at += right;
-        round += 1;
-        if round % 13 == 9 && at < n {
-            // away and back: the state must survive a snapshot taken right after a window
-            e.save(false)?;
-            e.read(&[7, 8, 9, 10, 11], |_| true)?;
-            let to = e.resume(&p)?;
-            ensure!(to == start + at, "came back to {to}, expected {}", start + at);
+        if x != y && input < 1e-2 && u.min(v) <= 2.0 * noise {
+            ties += 1;
+            first.get_or_insert((at.0, at.1, u, v, noise));
         }
     }
-    let (half, most) = summary("  windows  ", &diffs, n);
-    ensure!(half < 1e-4 && most < 1e-2, "windows do not predict what single tokens do");
+    let part = want.iter().zip(got).position(|(a, b)| kl(a, b) > 1e-3).map(|i| start + i).context("they never part at one token")?;
+    let (token, layer, u, v, noise) = first.context("no tie")?;
+    ensure!(token <= part, "they part at token {part}, before the first tie at {token}");
+    println!("    rounding: {ties} ties between experts, the first at token {token} in layer {layer} (the last pick leads by {u:.1e} / {v:.1e}, the router logits differ by {noise:.1e}); they part at token {part}. All {close} steps with inputs as good as equal agree");
     Ok(())
 }
 

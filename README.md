@@ -126,6 +126,9 @@ A single token takes about 16.4 ms, a window of 4 about 25.6 ms, one of 8 about 
 `vega-moe compare` also measures how far windows and single steps are apart, next to a yardstick: two single-step runs that
 differ only in how the prompt's beginning was read. Over 1052 tokens the best token differed 9 times with windows and 2
 times in the yardstick, always at near-ties (at most 0.08 logits). With the experts split: 3 times, at most 0.02.
+In some texts, such as tables of similar numbers, they part further: rounding decides a tie between two experts, and all that
+follows differs. `compare` then looks at every expert step, and fails unless such a tie came first, the same experts gave
+the same outputs, and other experts were picked only at a tie.
 
 Several requests at once (`serve --dflash`, three cards at 170 W, clients sending nine mixed prompts with answers of up to 200
 tokens; the total includes reading the prompts):
