@@ -18,7 +18,7 @@ Needs Rust, `hipcc` and the HIP runtime. rocBLAS is not used.
     vega-moe tokenize -m MODEL_DIR < texts.json
 
 `--gpus all` ignores `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES`; without `--gpus` they apply. Other options:
-`--ctx`, `--chunk`, `--snapshots`, `--drafts 0` (no drafting), `--lookup 0` (no copying), `--engram-mmap` (leave the table in its file, in the page cache); for `serve` also
+`--ctx`, `--chunk`, `--snapshots`, `--drafts 0` (no drafting), `--lookup 0` (no copying), `--engram-mmap` (leave the table in its file, in the page cache), `--threads N` (CPU threads that prepare the input, 8 by default; loading uses every core), `--low-cpu` (sleep while waiting for the cards); for `serve` also
 `--host`, `--port`, `--api-key`, `--parallel N` (requests worked on at once, 1 by default), `--shared-chunk`. `VEGA_PROFILE=1` with `bench` prints the time of every kernel.
 
 The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/completions`, `/v1/models` and `/health`.
@@ -39,6 +39,12 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
   split then unless `--split-from` is given: that would take most of the context and only helps while one request is
   alone. With DFlash 2 the last card gets two layers fewer, to make up for the drafter's time. A follow-up goes on from its
   saved state.
+- Waits for the cards spin; with `--low-cpu` they sleep. HIP never reuses the signals of a stream that has loaded weights, nor,
+  while waits sleep, those its own copies between card and host or card and card take. Each signal can hold one of the 4096
+  events the kernel driver gives a process to wake threads with, and without any left sleeping threads spin too. So the
+  stream is made anew once the weights are loaded (`Gpu::loaded`), every pass copies with a kernel (`copy_words`), and cards
+  hand over through system RAM. Either way one thread of the HSA runtime takes most of a core while there is work; with
+  `--low-cpu` because its wait for events returns at once.
 - Several prompts are read one at a time, the one with the least left first, so that each gets its answer as early as possible
   and writers are held up by one only. After waiting 30 s a prompt goes before shorter ones.
 - A beginning shared by different conversations is read once. The recurrent layers can only go on from a saved state, so
@@ -118,6 +124,14 @@ tokens; the total includes reading the prompts):
 | `--parallel 6`, 3 clients | 160 | 71 | 0.42 s |
 | `--parallel 6`, 4 clients | 172 | 61 | 0.51 s |
 | `--parallel 6`, 6 clients | 173 | 38 | 0.67 s |
+
+CPU use with `--parallel 4`, in % of one core:
+
+| | default | `--low-cpu` | its speed |
+|---|---|---|---|
+| 1 writer | 185 to 204 | 116 to 124 | up to 7% lower |
+| 4 writers | 199 to 201 | 130 to 141 | about 3% lower, close to the variation between runs |
+| reading 16000 tokens | 202 to 204 | 110 to 113 | the same |
 
 A long prompt slows the others down while it is read, so it is read in steps of at most `--shared-chunk` tokens (128) while
 any of them is writing. With `--parallel 4`, three writers and a prompt of 16647 tokens, which takes 7.0 s alone; the writers'

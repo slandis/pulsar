@@ -742,6 +742,12 @@ TBS(F)
 // does nothing: what a launch costs
 KERNEL nothing() {}
 
+// n words, within a card or to and from system RAM. Blocks of 256
+KERNEL copy_words(const u32* a, u32* b, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) b[i] = a[i];
+}
+
 constexpr int FF = 512, FRG = FF / 64;
 // One token: h[e] = silu(gate_e . x) * (up_e . x), e < 8 routed, e = 8 the shared expert. x: [2048]. Blocks (9 * 8) of
 // 512; waves 0..3 the gate's quarters of the columns, 4..7 the up's

@@ -266,7 +266,7 @@ impl Dflash {
         self.rings.lo = lo.max((p.pos + BLOCK).saturating_sub(RING));
         let (g, w, lo) = (p.g, &self.w, self.rings.lo);
         emb(&mut self.h_emb[..]);
-        g.put(self.emb.ptr, &self.h_emb[..])?;
+        g.send(self.emb.ptr, &self.h_emb[..])?;
         launch!(g, "df_in", (64, 1), 64; &self.emb, &self.mask, &self.x)?;
         let none = 0u64;
         for (l, b) in w.layers.iter().enumerate() {
@@ -296,9 +296,9 @@ impl Dflash {
         launch!(g, "df_top", (16, 1), 64; &a.0, &a.1, 256 * TOP, &b.0, &b.1)?;
         launch!(g, "df_top", (1, 1), 64; &b.0, &b.1, 16 * TOP, &c.0, &c.1)?;
         p.mm(&w.gate, 1, self.hid.ptr, self.sel.ptr)?;
-        g.get(&mut self.h_v[..], c.0.ptr)?;
-        g.get(&mut self.h_i[..], c.1.ptr)?;
-        g.get(&mut self.h_sel[..], self.sel.ptr)?;
+        g.recv(&mut self.h_v[..], c.0.ptr)?;
+        g.recv(&mut self.h_i[..], c.1.ptr)?;
+        g.recv(&mut self.h_sel[..], self.sel.ptr)?;
         g.sync()?;
         Ok(true)
     }

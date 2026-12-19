@@ -5,6 +5,7 @@ use crate::model::{Config, N};
 use crate::pack::dequant_row;
 use anyhow::{Context, Result, ensure};
 use memmap2::{Mmap, MmapMut, MmapOptions};
+use rayon::ThreadPool;
 use rayon::prelude::*;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -90,7 +91,7 @@ impl Tables {
         dequant_row(self.embd_ty, &self.embd[t as usize * n..][..n], out);
     }
     /// Embeddings of tokens[from..from + n] into `embd` and their engram rows into `ple`, N floats a token each.
-    pub fn fill(&self, tokens: &[i32], from: usize, n: usize, embd: &mut [f32], ple: &mut [f32]) {
+    pub fn fill(&self, pool: &ThreadPool, tokens: &[i32], from: usize, n: usize, embd: &mut [f32], ple: &mut [f32]) {
         let tb = self.table_ty.row_bytes(ROW);
         let one = |(i, (e, p)): (usize, (&mut [f32], &mut [f32]))| {
             let at = from + i;
@@ -103,10 +104,10 @@ impl Tables {
             }
         };
         let (e, p) = (&mut embd[..n * N], &mut ple[..n * N]);
-        if n < 4 {
+        if n < 4 || pool.current_num_threads() == 1 {
             e.chunks_exact_mut(N).zip(p.chunks_exact_mut(N)).enumerate().for_each(one);
         } else {
-            e.par_chunks_exact_mut(N).zip(p.par_chunks_exact_mut(N)).enumerate().for_each(one);
+            pool.install(|| e.par_chunks_exact_mut(N).zip(p.par_chunks_exact_mut(N)).enumerate().for_each(one));
         }
     }
 }

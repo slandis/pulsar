@@ -163,9 +163,10 @@ struct Team<'a> {
 
 struct Inbox {
     /// INBOX for every conversation
-    buf: Vec<Buf>,
+    /// in system RAM
+    buf: Vec<Pinned<f32>>,
     /// the sum over the drafter's taps so far
-    feat: Option<Vec<Buf>>,
+    feat: Option<Vec<Pinned<f32>>>,
     /// recorded by this card once it has copied a chunk out
     taken: Vec<Event>,
 }
@@ -303,6 +304,8 @@ struct Snapshot {
 }
 
 pub struct Engine {
+    /// prepares the input; loading uses rayon's own pool, with every core
+    pool: rayon::ThreadPool,
     pub cfg: Config,
     pub max_ctx: usize,
     pub chunk: usize,
@@ -345,6 +348,10 @@ pub struct Options {
     pub max_ctx: Option<usize>,
     pub chunk: usize,
     pub engram_in_ram: bool,
+    /// threads that prepare the input while reading and writing
+    pub threads: usize,
+    /// waits for the cards sleep instead of spinning
+    pub low_cpu: bool,
     pub snapshots: usize,
     /// conversations that can be under way at once, each with its own context
     pub parallel: usize,
@@ -395,15 +402,16 @@ impl Engine {
         let max_ctx = Self::choose_ctx(&cfg, &loaded, opt)?;
         let n = loaded.len();
         let exchange = if loaded.iter().all(|l| !l.shares.is_empty()) {
-            Some(Exchange { boxes: Pinned::coherent((n + 1) * BOX)?, flags: Pinned::coherent((n + 1) * FLAG)?, bad: Pinned::coherent(1)?, seq: Cell::new(0) })
+            Some(Exchange { boxes: Pinned::new((n + 1) * BOX)?, flags: Pinned::new((n + 1) * FLAG)?, bad: Pinned::new(1)?, seq: Cell::new(0) })
         } else {
             None
         };
-        let cards = loaded.into_iter().enumerate().map(|(i, l)| Card::new(l, &cfg, i == 0, max_ctx, opt.chunk, opt.parallel, &tables)).collect::<Result<Vec<_>>>()?;
-        for c in &cards {
-            c.gpu.sync()?;
+        let mut cards = loaded.into_iter().enumerate().map(|(i, l)| Card::new(l, &cfg, i == 0, max_ctx, opt.chunk, opt.parallel, &tables)).collect::<Result<Vec<_>>>()?;
+        for c in &mut cards {
+            c.gpu.loaded(opt.low_cpu)?;
         }
-        let mut e = Engine { cfg, max_ctx, chunk: opt.chunk, drafts: opt.drafts, draft_min: opt.draft_min, draft_gain: opt.draft_gain, lookup: opt.lookup, block_from: opt.block_from, tap_from: 0, split_from: opt.split_from, exchange, cards, tables, tokens: vec![], flip: 0, tail: Tail::default(), seq: 0, slot: 0, parked: vec![], flight: None, used: vec![0; opt.parallel], alone: true, snaps: vec![], clock: 0 };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(opt.threads).thread_name(|i| format!("input {i}")).build()?;
+        let mut e = Engine { cfg, pool, max_ctx, chunk: opt.chunk, drafts: opt.drafts, draft_min: opt.draft_min, draft_gain: opt.draft_gain, lookup: opt.lookup, block_from: opt.block_from, tap_from: 0, split_from: opt.split_from, exchange, cards, tables, tokens: vec![], flip: 0, tail: Tail::default(), seq: 0, slot: 0, parked: vec![], flight: None, used: vec![0; opt.parallel], alone: true, snaps: vec![], clock: 0 };
         for slot in 1..opt.parallel {
             let parts = e.cards.iter().map(|c| c.part(&e.cfg, max_ctx)).collect::<Result<_>>()?;
             e.parked.push(Parked { slot, parts, tokens: vec![], tap_from: 0, flip: 0, tail: Tail::default(), flight: None });
@@ -424,8 +432,8 @@ impl Engine {
             let attn = c.layers.iter().filter(|l| cfg.attn[l.index]).count() + c.mtp.is_some() as usize;
             // activations: ~210 KiB a chunk token; snapshots: ~2.2 MiB a layer
             let fixed = opt.chunk * ((230 << 10) + if c.mtp.is_some() { 76 << 10 } else { 0 } + if c.taps.is_some() { 100 << 10 } else { 0 }) + (opt.snapshots * c.layers.len() * 9 / 4 + 512) * (1 << 20)
-                // each further conversation: its recurrent states, the drafter's rings, its chunks between two cards
-                + (opt.parallel - 1) * (c.layers.len() * (7 << 19) + if c.dflash.is_some() { 84 << 20 } else { 0 } + INBOX * opt.chunk * (40 << 10));
+                // each further conversation: its recurrent states, the drafter's rings
+                + (opt.parallel - 1) * (c.layers.len() * (7 << 19) + if c.dflash.is_some() { 84 << 20 } else { 0 });
             let free = c.gpu.mem()?.0.saturating_sub(fixed);
             // the index scores take a quarter float a position for every chunk token
             most = most.min(free / (opt.parallel * ctx_bytes(attn) + opt.chunk));
@@ -675,7 +683,7 @@ impl Engine {
         let (mut out, mut shares, mut chance, mut expected) = (vec![], vec![], 1.0, 1.0);
         loop {
             let (t, tb) = (toks.len(), if toks.len() == 1 { 1 } else { width(toks.len()) });
-            m.put(&c.gpu, t, |i, o| self.tables.embed(toks[i], o))?;
+            m.put(&c.gpu, &self.pool, t, |i, o| self.tables.embed(toks[i], o))?;
             let p = Pass { g: &c.gpu, sc: &c.sc, t, tb, tbs: 1, pos };
             p.mtp_in(m, from)?;
             p.layer(&m.w.layer, &m.cache, 2, None, 0, Tail::default(), None, None)?;
@@ -824,18 +832,18 @@ impl Engine {
             c.gpu.bind()?;
             let mode = if let Some(p) = &mut c.ple {
                 p.fed[feed].wait()?; // this slot's last chunk has left host memory
-                self.tables.fill(&self.tokens, pos, t, &mut p.host_embd[feed], &mut p.host_ple[feed]);
-                c.gpu.put(p.embd.ptr, &p.host_embd[feed][..t * N])?;
-                c.gpu.put(p.ple.ptr, &p.host_ple[feed][..t * N])?;
+                self.tables.fill(&self.pool, &self.tokens, pos, t, &mut p.host_embd[feed], &mut p.host_ple[feed]);
+                c.gpu.send(p.embd.ptr, &p.host_embd[feed][..t * N])?;
+                c.gpu.send(p.ple.ptr, &p.host_ple[feed][..t * N])?;
                 c.gpu.record(&p.fed[feed])?;
                 launch!(c.gpu, &format!("to_tb_{tb}"), (N / 64, t.div_ceil(tb)), 64; &p.embd, &c.sc.y, N, t)?;
                 0
             } else {
                 let b = c.inbox.as_ref().unwrap();
                 c.gpu.after(&before[i - 1].sent[slot])?;
-                c.gpu.copy(c.sc.res.ptr, b.buf[slot].ptr, bytes)?;
+                c.gpu.copy(c.sc.res.ptr, b.buf[slot].as_ptr() as u64, bytes)?;
                 if let (true, Some(f), Some(m)) = (tapped, &b.feat, &c.taps) {
-                    c.gpu.copy(m.feat.ptr, f[slot].ptr, bytes / model::HC)?;
+                    c.gpu.copy(m.feat.ptr, f[slot].as_ptr() as u64, bytes / model::HC)?;
                 }
                 c.gpu.record(&b.taken[slot])?;
                 2
@@ -859,7 +867,7 @@ impl Engine {
                 // its cache follows the model's, except where `draft` has been already
                 let p = Pass { g: &c.gpu, sc: &c.sc, t, tb, tbs: t.div_ceil(tb), pos };
                 if m.upto < pos + t {
-                    m.put(&c.gpu, t, |i, o| self.tables.embed(self.tokens[pos + i], o))?;
+                    m.put(&c.gpu, &self.pool, t, |i, o| self.tables.embed(self.tokens[pos + i], o))?;
                     p.mtp_read(m)?;
                     m.upto = pos + t;
                 } else {
@@ -869,9 +877,9 @@ impl Engine {
             if let Some(n) = next.first() {
                 let b = n.inbox.as_ref().unwrap();
                 c.gpu.after(&b.taken[slot])?; // the next card has taken this slot's last chunk
-                c.gpu.copy(b.buf[slot].ptr, c.sc.res.ptr, bytes)?;
+                c.gpu.copy(b.buf[slot].as_ptr() as u64, c.sc.res.ptr, bytes)?;
                 if let (true, Some(f), Some(m)) = (tapped, &b.feat, &c.taps) {
-                    c.gpu.copy(f[slot].ptr, m.feat.ptr, bytes / model::HC)?;
+                    c.gpu.copy(f[slot].as_ptr() as u64, m.feat.ptr, bytes / model::HC)?;
                 }
                 c.gpu.record(&c.sent[slot])?;
             }
@@ -1084,8 +1092,8 @@ impl Card {
         } else {
             let places = 0..parallel * INBOX;
             Some(Inbox {
-                buf: places.clone().map(|_| f(D)).collect::<Result<_>>()?,
-                feat: if taps.as_ref().is_some_and(|t| t.before) { Some(places.clone().map(|_| f(N)).collect::<Result<_>>()?) } else { None },
+                buf: places.clone().map(|_| Pinned::new(chunk * D)).collect::<Result<_>>()?,
+                feat: if taps.as_ref().is_some_and(|t| t.before) { Some(places.clone().map(|_| Pinned::new(chunk * N)).collect::<Result<_>>()?) } else { None },
                 taken: places.map(|_| g.event()).collect::<Result<_>>()?,
             })
         };
@@ -1170,13 +1178,13 @@ impl Card {
         p.argmax(&o.logits, n, -1, &o.best)?;
         // Pinned memory has a fixed address; the copies land before `sync` returns
         let hb = unsafe { std::slice::from_raw_parts_mut(o.h_best.as_ptr() as *mut i32, 2 * t) };
-        p.g.get(hb, o.best.ptr)?;
+        p.g.recv(hb, o.best.ptr)?;
         if want == Want::Logits {
             let hl = unsafe { std::slice::from_raw_parts_mut(o.h_logits.as_ptr() as *mut f32, n * t) };
             if tb > 1 {
                 launch!(p.g, "logit_rows", (n / 64, 1), 64; &o.logits, tb, &o.rows, n, t)?;
             }
-            p.g.get(hl, if tb > 1 { o.rows.ptr } else { o.logits.ptr })?;
+            p.g.recv(hl, if tb > 1 { o.rows.ptr } else { o.logits.ptr })?;
         }
         Ok(())
     }
@@ -1184,22 +1192,22 @@ impl Card {
 
 impl MtpMem {
     /// Sends T embeddings to `e`.
-    fn put(&mut self, g: &Gpu, t: usize, f: impl Fn(usize, &mut [f32]) + Sync) -> Result<()> {
+    fn put(&mut self, g: &Gpu, pool: &rayon::ThreadPool, t: usize, f: impl Fn(usize, &mut [f32]) + Sync) -> Result<()> {
         let i = self.next % MTP_FEED;
         self.next += 1;
         self.fed[i].wait()?;
         let h = &mut self.host[i][..t * N];
-        if t < 8 {
+        if t < 8 || pool.current_num_threads() == 1 {
             h.chunks_exact_mut(N).enumerate().for_each(|(i, o)| f(i, o));
         } else {
-            h.par_chunks_exact_mut(N).enumerate().for_each(|(i, o)| f(i, o));
+            pool.install(|| h.par_chunks_exact_mut(N).enumerate().for_each(|(i, o)| f(i, o)));
         }
-        g.put(self.e.ptr, &self.host[i][..t * N])?;
+        g.send(self.e.ptr, &self.host[i][..t * N])?;
         g.record(&self.fed[i])
     }
     /// The draft after the call's i-th token and its share, to `h_best`.
     fn fetch(&mut self, g: &Gpu, i: usize) -> Result<()> {
-        g.get(&mut self.h_best[..2], self.best.ptr + 8 * i as u64)?;
+        g.recv(&mut self.h_best[..2], self.best.ptr + 8 * i as u64)?;
         g.sync()
     }
 }

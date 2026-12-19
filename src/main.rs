@@ -41,6 +41,12 @@ struct ModelArgs {
     /// Leave the engram table in its file (page cache) instead of copying it into RAM
     #[arg(long)]
     engram_mmap: bool,
+    /// CPU threads that prepare the input while reading and writing. Loading uses every core
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(1..=1024))]
+    threads: u16,
+    /// Sleep while waiting for the cards instead of spinning: less CPU time, and a lone request is written a little slower
+    #[arg(long)]
+    low_cpu: bool,
     /// Conversation states kept on the cards so that follow-up prompts are not read again
     #[arg(long, default_value_t = 8)]
     snapshots: usize,
@@ -221,7 +227,7 @@ fn open_gpus(m: &ModelArgs) -> Result<Vec<hip::Gpu>> {
 fn load(m: &ModelArgs, parallel: usize) -> Result<(gguf::Gguf, engine::Engine)> {
     let gpus = open_gpus(m)?;
     let g = gguf::Gguf::open(&m.model)?;
-    let opt = engine::Options { max_ctx: m.ctx, chunk: m.chunk, engram_in_ram: !m.engram_mmap, snapshots: m.snapshots, parallel, drafts: m.drafts as usize, draft_min: m.draft_min, draft_gain: m.draft_gain, lookup: m.lookup as usize, block_from: m.dflash_from, split_from: m.split_from.unwrap_or(if parallel > 1 { 0 } else { 2 }) };
+    let opt = engine::Options { max_ctx: m.ctx, chunk: m.chunk, engram_in_ram: !m.engram_mmap, threads: m.threads as usize, low_cpu: m.low_cpu, snapshots: m.snapshots, parallel, drafts: m.drafts as usize, draft_min: m.draft_min, draft_gain: m.draft_gain, lookup: m.lookup as usize, block_from: m.dflash_from, split_from: m.split_from.unwrap_or(if parallel > 1 { 0 } else { 2 }) };
     ensure!(m.dflash.is_none() || m.drafts > 0, "--dflash works together with the model's draft layer: --drafts must not be 0");
     let df = m.dflash.as_deref().map(gguf::Gguf::open).transpose()?;
     let t0 = std::time::Instant::now();

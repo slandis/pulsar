@@ -14,12 +14,12 @@ unsafe extern "C" {
     fn hipDeviceGetName(name: *mut c_char, len: c_int, dev: c_int) -> c_int;
     fn hipDeviceGetPCIBusId(id: *mut c_char, len: c_int, dev: c_int) -> c_int;
     fn hipSetDevice(dev: c_int) -> c_int;
+    fn hipSetDeviceFlags(flags: c_uint) -> c_int;
     fn hipMemGetInfo(free: *mut usize, total: *mut usize) -> c_int;
     fn hipMalloc(p: *mut Ptr, n: usize) -> c_int;
     fn hipFree(p: Ptr) -> c_int;
     fn hipHostMalloc(p: *mut Ptr, n: usize, flags: c_uint) -> c_int;
     fn hipHostFree(p: Ptr) -> c_int;
-    fn hipMemcpy(dst: Ptr, src: *const c_void, n: usize, kind: c_int) -> c_int;
     fn hipMemcpyAsync(dst: Ptr, src: *const c_void, n: usize, kind: c_int, st: Ptr) -> c_int;
     fn hipMemsetAsync(dst: Ptr, v: c_int, n: usize, st: Ptr) -> c_int;
     fn hipStreamCreateWithFlags(st: *mut Ptr, flags: c_uint) -> c_int;
@@ -82,16 +82,11 @@ pub struct Pinned<T> {
 }
 unsafe impl<T: Send> Send for Pinned<T> {}
 impl<T: Copy> Pinned<T> {
-    pub fn new(n: usize) -> Result<Self> {
-        Self::with(n, 0)
-    }
     /// What a kernel writes here, kernels on other cards see while it runs.
-    pub fn coherent(n: usize) -> Result<Self> {
-        Self::with(n, 0x4000_0003) // coherent, mapped, for all cards
-    }
-    fn with(n: usize, flags: c_uint) -> Result<Self> {
+    pub fn new(n: usize) -> Result<Self> {
         let mut p = null_mut();
-        ck(unsafe { hipHostMalloc(&mut p, (n * size_of::<T>()).max(64), flags) }, "hipHostMalloc")?;
+        // 0x40000003: coherent, mapped, for all cards
+        ck(unsafe { hipHostMalloc(&mut p, (n * size_of::<T>()).max(64), 0x4000_0003) }, "hipHostMalloc")?;
         unsafe { std::ptr::write_bytes(p as *mut u8, 0, n * size_of::<T>()) };
         Ok(Self { p: p as *mut T, n })
     }
@@ -209,8 +204,33 @@ impl Gpu {
     }
     pub fn upload<T: Copy>(&self, v: &[T]) -> Result<Buf> {
         let b = self.alloc(size_of_val(v))?;
-        ck(unsafe { hipMemcpy(b.ptr as Ptr, v.as_ptr() as *const c_void, b.bytes, 1) }, "hipMemcpy (upload)")?;
+        self.put(b.ptr, v)?;
+        self.sync()?;
         Ok(b)
+    }
+    /// Ends the loading: goes on with a new stream, as HIP never reuses the signals of one that has loaded weights. `sleep`:
+    /// from here on waits sleep instead of spinning.
+    ///
+    /// The kernel driver has 4096 events a process that can wake a sleeping thread. HIP never gives back those it takes for
+    /// its own copies to and from a card while waits sleep, nor those of a stream made before they did, and once
+    /// none is left its threads spin. So the order here matters, and the engine's passes copy with `send`, `recv` and `copy`.
+    pub fn loaded(&mut self, sleep: bool) -> Result<()> {
+        self.sync()?;
+        self.bind()?;
+        let mut s = null_mut();
+        if sleep {
+            ck(unsafe { hipSetDeviceFlags(4) }, "hipSetDeviceFlags")?; // 4: blocking waits
+        }
+        ck(unsafe { hipStreamCreateWithFlags(&mut s, 1) }, "hipStreamCreate")?;
+        ck(unsafe { hipStreamDestroy(std::mem::replace(&mut self.stream, s)) }, "hipStreamDestroy")
+    }
+    /// `put` from `Pinned` memory, by a kernel: for what every pass does, see `loaded`.
+    pub fn send<T: Copy>(&self, dst: u64, src: &[T]) -> Result<()> {
+        self.copy(dst, src.as_ptr() as u64, size_of_val(src))
+    }
+    /// `get` to `Pinned` memory, by a kernel.
+    pub fn recv<T: Copy>(&self, dst: &mut [T], src: u64) -> Result<()> {
+        self.copy(dst.as_mut_ptr() as u64, src, size_of_val(dst))
     }
     /// Host to device after the stream's work so far. `src` must stay untouched until the copy has run.
     pub fn put<T: Copy>(&self, dst: u64, src: &[T]) -> Result<()> {
@@ -220,9 +240,13 @@ impl Gpu {
     pub fn get<T: Copy>(&self, dst: &mut [T], src: u64) -> Result<()> {
         ck(unsafe { hipMemcpyAsync(dst.as_mut_ptr() as Ptr, src as *const c_void, size_of_val(dst), 2, self.stream) }, "hipMemcpyAsync (get)")
     }
-    /// Device to device, to this card or another, on this card's stream.
+    /// Whole words within this card, or between it and `Pinned` memory, on its stream, by a kernel.
     pub fn copy(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
-        ck(unsafe { hipMemcpyAsync(dst as Ptr, src as *const c_void, bytes, 3, self.stream) }, "hipMemcpyAsync (device)")
+        let n = bytes / 4;
+        if n == 0 {
+            return Ok(());
+        }
+        self.launch_raw("copy_words", (n.div_ceil(256), 1), 256, &mut [src, dst, n.raw()])
     }
     /// An event for this card's stream to record: HIP ties an event to the card that is current when it is made.
     pub fn event(&self) -> Result<Event> {
