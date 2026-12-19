@@ -37,6 +37,9 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
   does its work in two rounds, for which the places must hold half of the experts. They get the memory that is left after
   everything else: a longer `--ctx`, `--parallel` and `--snapshots` take from them. The kernels are compiled once for each
   model's sizes, and the model chooses at load (`Geo` in `src/model.rs`). Its experts are not split between the cards.
+- The kernel moving or unmapping memory that the cards can reach makes the driver stop all their queues, for up to seconds. So
+  the engine keeps NUMA balancing off itself with a memory policy of its own, and has ROCm take that memory from the driver
+  (`HSA_USERPTR_FOR_PAGED_MEM=0`). A policy set with `numactl` and a value set for the variable are left as they are.
 - With 3 or more cards, a window of Qwen4-35B-A3B runs its experts on all of them at once (`kernels/share.h`). Each card also holds its share
   of the other cards' experts, 4.3 to 4.6 GiB with 3 cards. The layer's card posts the tokens in host memory and raises a
   flag, the others wait for it in a kernel and post their sums back: about 25 us a round trip for one token, where HIP's

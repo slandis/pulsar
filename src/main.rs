@@ -251,7 +251,33 @@ fn defaults(g: &gguf::Gguf) -> sample::Params {
     sample::Params { temperature: f("temp", 1.0), top_k: f("top_k", 20.0) as usize, top_p: f("top_p", 0.95), min_p: 0.0, seed: None }
 }
 
+/// Keeps the kernel's NUMA balancing off this process. To learn who uses a page it unmaps it now and then; with memory the cards
+/// can reach, the driver must stop all their queues for that, which has cost up to seconds at a time. The kernel leaves out
+/// processes with a memory policy of their own, even if, as here, it says what happens anyway: take memory from the nearest node.
+/// Threads and `exec` inherit it, so this comes first.
+fn no_numa_balancing() {
+    let mut mode: libc::c_int = 0;
+    let none = std::ptr::null_mut::<libc::c_ulong>();
+    unsafe {
+        // a policy chosen by the user, say with numactl, stays
+        if libc::syscall(libc::SYS_get_mempolicy, &mut mode, none, 0usize, 0usize, 0usize) == 0 && mode == libc::MPOL_DEFAULT {
+            libc::syscall(libc::SYS_set_mempolicy, libc::MPOL_LOCAL, none, 0usize); // where it fails, all is as without
+        }
+    }
+}
+
+/// Has ROCm take the system memory the cards use from the driver, which keeps it in place. By default it is ordinary memory of the
+/// process: when the kernel moves any of it, as it does to make room for large pages, the driver must stop all queues as well.
+fn memory_in_place() {
+    const SWITCH: &str = "HSA_USERPTR_FOR_PAGED_MEM";
+    if std::env::var_os(SWITCH).is_none() {
+        unsafe { std::env::set_var(SWITCH, "0") }; // no other thread runs yet, and ROCm reads it when it starts
+    }
+}
+
 fn main() -> Result<()> {
+    no_numa_balancing();
+    memory_in_place();
     match Cli::parse().cmd {
         Cmd::Serve { m, parallel, shared_chunk, host, port, api_key } => {
             ensure!(shared_chunk >= 16 && shared_chunk % 16 == 0, "--shared-chunk must be a multiple of 16");
