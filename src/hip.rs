@@ -47,7 +47,8 @@ fn ck(e: c_int, what: &str) -> Result<()> {
     bail!("HIP: {what}: {s} (error {e})")
 }
 
-static CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/engine.co"));
+/// The kernels, compiled for the sizes of each model.
+static CODE: [&[u8]; 2] = [include_bytes!(concat!(env!("OUT_DIR"), "/engine.co")), include_bytes!(concat!(env!("OUT_DIR"), "/engine_flash.co"))];
 
 pub fn device_count() -> Result<usize> {
     let mut n = 0;
@@ -84,10 +85,15 @@ unsafe impl<T: Send> Send for Pinned<T> {}
 impl<T: Copy> Pinned<T> {
     /// What a kernel writes here, kernels on other cards see while it runs.
     pub fn new(n: usize) -> Result<Self> {
+        let p = Self::raw(n)?;
+        unsafe { std::ptr::write_bytes(p.p as *mut u8, 0, n * size_of::<T>()) };
+        Ok(p)
+    }
+    /// `new` with whatever the memory holds: for plain numbers that are about to be written.
+    pub fn raw(n: usize) -> Result<Self> {
         let mut p = null_mut();
         // 0x40000003: coherent, mapped, for all cards
         ck(unsafe { hipHostMalloc(&mut p, (n * size_of::<T>()).max(64), 0x4000_0003) }, "hipHostMalloc")?;
-        unsafe { std::ptr::write_bytes(p as *mut u8, 0, n * size_of::<T>()) };
         Ok(Self { p: p as *mut T, n })
     }
 }
@@ -170,7 +176,7 @@ impl Gpu {
         let (mut stream, mut module) = (null_mut(), null_mut());
         unsafe {
             ck(hipSetDevice(dev as c_int), "hipSetDevice")?;
-            let e = hipModuleLoadData(&mut module, CODE.as_ptr() as *const c_void);
+            let e = hipModuleLoadData(&mut module, CODE[crate::model::geo().flash as usize].as_ptr() as *const c_void);
             ck(e, &format!("loading the gfx900 kernels on device {dev} ({name}); is it a gfx900 card?"))?;
             ck(hipStreamCreateWithFlags(&mut stream, 1), "hipStreamCreate")?; // 1: non-blocking
         }

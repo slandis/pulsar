@@ -1,4 +1,4 @@
-//! Byte-level BPE from the GGUF's vocabulary (pre-tokenizer "qwen4").
+//! Byte-level BPE from the GGUF's vocabulary (pre-tokenizer "qwen4", also called "qwen35").
 use crate::gguf::{Gguf, Value};
 use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::{Result, ensure};
@@ -46,7 +46,7 @@ fn byte_chars() -> [char; 256] {
 impl Tokenizer {
     pub fn new(g: &Gguf) -> Result<Self> {
         let (model, pre) = (g.str("tokenizer.ggml.model")?, g.str("tokenizer.ggml.pre")?);
-        ensure!(model == "gpt2" && pre == "qwen4", "the tokenizer is {model}/{pre}; this engine knows gpt2/qwen4");
+        ensure!(model == "gpt2" && matches!(pre, "qwen4" | "qwen35"), "the tokenizer is {model}/{pre}; this engine knows gpt2/qwen4 and qwen35");
         let text = |v: &Value| if let Value::Str(s) = v { s.clone() } else { String::new() };
         let toks: Vec<String> = g.arr("tokenizer.ggml.tokens")?.iter().map(text).collect();
         let types = g.ints("tokenizer.ggml.token_type")?;

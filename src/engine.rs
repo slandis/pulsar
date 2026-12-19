@@ -7,7 +7,7 @@ use crate::engram::Tables;
 use crate::gguf::Gguf;
 use crate::hip::{Buf, Event, Gpu, Pinned};
 use crate::launch;
-use crate::model::{self, Attn, Config, D, FF, Gdn, Hc, Layer, Loaded, Mat, Mixer, Moe, N, Ple, Share};
+use crate::model::{self, Attn, Config, Gdn, Hc, Layer, Loaded, Mat, Mixer, Moe, Ple, Share, geo};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -23,24 +23,27 @@ const MTP_FEED: usize = 6; // the same for the draft layer, whose card runs behi
 pub const WINDOW: usize = 8;
 /// The most the draft layer adds; longer windows are for text copied from the context.
 pub const CHAIN: usize = 3;
+/// Memory the experts' slots leave free on a card.
+const SPARE: usize = 300 << 20;
+/// Blocks that copy experts from system RAM.
+const FETCHERS: usize = 256;
 /// The kernels' width for a window of n tokens.
 fn width(n: usize) -> usize {
     if n <= 4 { 4 } else { 8 }
 }
 /// Drafts come from the output matrix's first 64 * this rows: BPE ids are in order of merging, so the common tokens are there.
 const DRAFT_GROUPS: usize = 1536;
-/// Past inputs a convolution keeps (kernels: STW), and the floats a token leaves for the recurrence (kernels: GC).
 /// Bytes of an `argmax` result: the tokens' pairs, then the kernel's working space.
 const BEST: usize = 256 + 256 * WINDOW * 16;
+/// Past inputs a convolution keeps (kernels: STW).
 const STW: usize = 11;
-const GC: usize = 8192 + 64;
 
 /// What a layer keeps between tokens.
 enum Cache {
     Gdn {
-        /// [32 heads][128][128]
+        /// [value heads][128][128]
         s: Buf,
-        /// the convolution's last inputs, [8192][STW]; the two swap roles every call
+        /// the convolution's last inputs, [channels][STW]; the two swap roles every call
         conv: [Buf; 2],
         /// the last window's inputs to the recurrence, [WINDOW][GC], until it is known which tokens stay; swap likewise
         inp: [Buf; 2],
@@ -53,14 +56,14 @@ impl Cache {
         Ok(if attn {
             Cache::Attn { k: g.zeros(ctx * 1024)?, v: g.zeros(ctx * 1024)?, idx_raw: g.zeros(ctx * 256)?, idx_pool: g.zeros(ctx * 64)? }
         } else {
-            let (conv, inp) = (8192 * STW * F, WINDOW * GC * F);
-            Cache::Gdn { s: g.zeros(32 * 128 * 128 * F)?, conv: [g.zeros(conv)?, g.zeros(conv)?], inp: [g.zeros(inp)?, g.zeros(inp)?] }
+            let (conv, inp) = (geo().conv() * STW * F, WINDOW * geo().gc() * F);
+            Cache::Gdn { s: g.zeros(geo().vheads * 128 * 128 * F)?, conv: [g.zeros(conv)?, g.zeros(conv)?], inp: [g.zeros(inp)?, g.zeros(inp)?] }
         })
     }
 }
 /// The engram layer's past inputs; the two swap roles every call.
 fn new_hist(g: &Gpu) -> Result<[Buf; 2]> {
-    Ok([g.zeros((8 + WINDOW) * D * F)?, g.zeros((8 + WINDOW) * D * F)?])
+    Ok([g.zeros((8 + WINDOW) * geo().d * F)?, g.zeros((8 + WINDOW) * geo().d * F)?])
 }
 
 /// Activations, sized for one chunk.
@@ -69,10 +72,13 @@ struct Scratch {
     xr: Buf,
     ssq: Buf,
     hc_p: Buf,
+    /// the products with the rows of `inject`, and with those of beta and alpha, where they are matrices of their own
+    hc_i: Buf,
+    ba: Buf,
     inj: Buf,
     mixed: Buf,
     y: Buf,
-    /// projections (the widest: 12352 rows a token)
+    /// projections
     proj: Buf,
     conv: Buf,
     mix_out: Buf,
@@ -85,6 +91,8 @@ struct Scratch {
     idx_sel: Buf,
     rlog: Buf,
     sel: Buf,
+    /// the picks' slots, for experts that take turns on the card
+    place: Buf,
     wsel: Buf,
     moe_h: Buf,
     rows4: Buf,
@@ -150,7 +158,7 @@ struct Exchange {
     bad: Pinned<i32>,
     seq: Cell<i32>,
 }
-const BOX: usize = 1024 + WINDOW * N;
+const BOX: usize = 1024 + WINDOW * 2048;
 const FLAG: usize = 1024;
 
 /// All cards at work on the experts of one card's layers.
@@ -389,13 +397,17 @@ fn ctx_bytes(attn: usize) -> usize {
 }
 
 impl Engine {
-    pub fn load(g: &Gguf, df: Option<&Gguf>, gpus: Vec<Gpu>, opt: &Options) -> Result<Self> {
-        let cfg = Config::read(g)?;
+    pub fn load(g: &Gguf, mg: Option<&Gguf>, df: Option<&Gguf>, gpus: Vec<Gpu>, opt: &Options) -> Result<Self> {
+        let mut cfg = Config::read(g)?;
+        if let Some(m) = mg {
+            cfg.draft_from(m)?;
+        }
+        let cfg = cfg;
         ensure!(opt.chunk >= 16 && opt.chunk % 16 == 0 && opt.chunk <= 2048, "the chunk must be a multiple of 16, 16 to 2048");
         // the table and the weights load side by side
         let (tables, loaded) = std::thread::scope(|s| {
             let t = s.spawn(|| Tables::load(g, &cfg, opt.engram_in_ram));
-            let l = model::load(g, &cfg, gpus, opt.drafts > 0 && cfg.mtp, df, opt.split_from > 0, opt.parallel);
+            let l = model::load(g, &cfg, gpus, (opt.drafts > 0 && cfg.mtp).then_some(mg.unwrap_or(g)), df, opt.split_from > 0, opt.parallel);
             (t.join().expect("the engram loader panicked"), l)
         });
         let (tables, loaded) = (tables?, loaded?);
@@ -423,20 +435,29 @@ impl Engine {
                 Err(_) => break, // VRAM is full: fewer snapshots
             }
         }
+        for c in &mut e.cards {
+            c.open_slots()?;
+        }
+        e.sync()?;
         eprintln!("{n} card(s), {} conversation(s) at once, context {max_ctx} tokens each, prompt chunk {}, {} snapshots", opt.parallel, opt.chunk, e.snaps.len());
         Ok(e)
     }
     fn choose_ctx(cfg: &Config, cards: &[Loaded], opt: &Options) -> Result<usize> {
-        let mut most = usize::MAX;
+        // `usual`: what leaves the experts that take turns a few more slots than they must have
+        let (mut most, mut usual) = (usize::MAX, usize::MAX);
         for c in cards {
             let attn = c.layers.iter().filter(|l| cfg.attn[l.index]).count() + c.mtp.is_some() as usize;
-            // activations: ~210 KiB a chunk token; snapshots: ~2.2 MiB a layer
+            // activations: ~210 KiB a chunk token; snapshots: ~2.2 MiB a layer; half as much again for the larger model
             let fixed = opt.chunk * ((230 << 10) + if c.mtp.is_some() { 76 << 10 } else { 0 } + if c.taps.is_some() { 100 << 10 } else { 0 }) + (opt.snapshots * c.layers.len() * 9 / 4 + 512) * (1 << 20)
                 // each further conversation: its recurrent states, the drafter's rings
-                + (opt.parallel - 1) * (c.layers.len() * (7 << 19) + if c.dflash.is_some() { 84 << 20 } else { 0 });
+                + (opt.parallel - 1) * (c.layers.len() * (7 << 19) + if c.dflash.is_some() { 4 * dflash::ring_bytes() } else { 0 });
+            let fixed = if geo().flash { fixed * 3 / 2 + SPARE } else { fixed };
             let free = c.gpu.mem()?.0.saturating_sub(fixed);
+            let each: usize = c.layers.iter().chain(c.mtp.iter().map(|m| &m.layer)).filter_map(|l| l.moe.home.as_ref()).map(|h| h.each()).sum();
+            let beside = |slots: usize| free.saturating_sub(slots * each) / (opt.parallel * ctx_bytes(attn) + opt.chunk);
             // the index scores take a quarter float a position for every chunk token
-            most = most.min(free / (opt.parallel * ctx_bytes(attn) + opt.chunk));
+            most = most.min(beside(geo().experts / 2));
+            usual = usual.min(beside(geo().experts * 9 / 16));
         }
         let most = (most / 1024 * 1024).min(cfg.ctx_train);
         match opt.max_ctx {
@@ -444,7 +465,8 @@ impl Engine {
             Some(c) => Ok(c.max(1024).next_multiple_of(1024)),
             None => {
                 ensure!(most >= 2048, "no VRAM left for a context");
-                Ok(most.min(131072))
+                // a longer one would take the place of experts, but a short one is of little use
+                Ok(if geo().flash { (usual / 1024 * 1024).clamp(most.min(16384), most.min(65536)) } else { most.min(131072) })
             }
         }
     }
@@ -623,7 +645,7 @@ impl Engine {
         let c = self.cards.last().unwrap();
         if let Some(m) = &c.mtp {
             c.gpu.bind()?;
-            launch!(c.gpu, "take_row", (D / 64, 1), 64; &c.sc.res, width, n - 1, &m.h0)?;
+            launch!(c.gpu, "take_row", (geo().d / 64, 1), 64; &c.sc.res, width, n - 1, &m.h0)?;
         }
         Ok(())
     }
@@ -739,7 +761,7 @@ impl Engine {
         &self.cards.last().unwrap().gpu
     }
     pub fn embedding(&self, t: i32) -> Vec<f32> {
-        let mut v = vec![0.0; N];
+        let mut v = vec![0.0; geo().n];
         self.tables.embed(t, &mut v);
         v
     }
@@ -747,7 +769,7 @@ impl Engine {
     pub fn taps(&self, tokens: usize) -> Result<Vec<(usize, Vec<f32>, Vec<f32>)>> {
         let n = width(tokens);
         self.cards.iter().filter_map(|c| c.taps.as_ref().map(|m| (c, m))).map(|(c, m)| {
-            let (mut x, mut sum) = (vec![0.0; m.w.layers.len() * N * n], vec![0.0; N * n]);
+            let (mut x, mut sum) = (vec![0.0; m.w.layers.len() * geo().n * n], vec![0.0; geo().n * n]);
             c.gpu.bind()?;
             c.gpu.get(&mut x, m.x.ptr)?;
             c.gpu.get(&mut sum, m.feat.ptr)?;
@@ -825,7 +847,7 @@ impl Engine {
     /// Hands the pass's work on some of the cards to them. `split`: windows may use all cards for their experts.
     fn through(&mut self, f: &Flight, on: std::ops::Range<usize>, split: bool) -> Result<()> {
         let Flight { t, tb, pos, want, inbox: slot, feed, flip, tail, tapped, .. } = *f;
-        let bytes = t.next_multiple_of(tb) * D * F;
+        let bytes = t.next_multiple_of(tb) * geo().d * F;
         for i in on {
             let (before, rest) = self.cards.split_at_mut(i);
             let (c, next) = rest.split_first_mut().unwrap();
@@ -833,10 +855,10 @@ impl Engine {
             let mode = if let Some(p) = &mut c.ple {
                 p.fed[feed].wait()?; // this slot's last chunk has left host memory
                 self.tables.fill(&self.pool, &self.tokens, pos, t, &mut p.host_embd[feed], &mut p.host_ple[feed]);
-                c.gpu.send(p.embd.ptr, &p.host_embd[feed][..t * N])?;
-                c.gpu.send(p.ple.ptr, &p.host_ple[feed][..t * N])?;
+                c.gpu.send(p.embd.ptr, &p.host_embd[feed][..t * geo().n])?;
+                c.gpu.send(p.ple.ptr, &p.host_ple[feed][..t * geo().n])?;
                 c.gpu.record(&p.fed[feed])?;
-                launch!(c.gpu, &format!("to_tb_{tb}"), (N / 64, t.div_ceil(tb)), 64; &p.embd, &c.sc.y, N, t)?;
+                launch!(c.gpu, &format!("to_tb_{tb}"), (geo().n / 64, t.div_ceil(tb)), 64; &p.embd, &c.sc.y, geo().n, t)?;
                 0
             } else {
                 let b = c.inbox.as_ref().unwrap();
@@ -895,7 +917,7 @@ impl Engine {
                 for (l, k) in c.layers.iter().zip(&c.caches) {
                     if let (Mixer::Gdn(w), Cache::Gdn { s, inp, .. }) = (&l.mixer, k) {
                         let i = &inp[self.flip];
-                        launch!(c.gpu, "gdn_core_1", (32, 1), 128; s, i, np, i, &c.sc.proj, &w.dt, &w.a, &w.norm, &c.sc.mix_out, 0, 0)?;
+                        launch!(c.gpu, "gdn_core_1", (geo().vheads, 1), 128; s, i, np, i, &c.sc.proj, &w.dt, &w.a, &w.norm, &c.sc.mix_out, 0, 0)?;
                     }
                 }
             }
@@ -1021,12 +1043,12 @@ impl Card {
         let mtp = match mtp {
             Some(w) => Some(MtpMem {
                 cache: Cache::new(g, true, ctx)?,
-                host: (0..MTP_FEED).map(|_| Pinned::new(chunk * N)).collect::<Result<_>>()?,
+                host: (0..MTP_FEED).map(|_| Pinned::new(chunk * geo().n)).collect::<Result<_>>()?,
                 fed: (0..MTP_FEED).map(|_| g.event()).collect::<Result<_>>()?,
                 next: 0,
-                e: f(N)?,
-                x: f(4 * 2 * N)?,
-                h0: g.zeros(D * F)?,
+                e: f(geo().n)?,
+                x: f(4 * 2 * geo().n)?,
+                h0: g.zeros(geo().d * F)?,
                 logits: g.alloc(WINDOW * DRAFT_GROUPS.min(cfg.vocab.div_ceil(64)) * 64 * F)?,
                 best: g.alloc(BEST)?,
                 h_best: Pinned::new(2)?,
@@ -1035,53 +1057,57 @@ impl Card {
             }),
             None => None,
         };
-        let jobs = chunk / 2 + 256;
+        let z = geo();
+        let jobs = chunk * z.topk / 16 + z.experts;
         let sc = Scratch {
-            res: f(D)?,
-            xr: f(D)?,
+            res: f(geo().d)?,
+            xr: f(geo().d)?,
             ssq: f(8)?,
             hc_p: f(4 * 320)?,
+            hc_i: f(4 * 64)?,
+            ba: f((2 * z.vheads).next_multiple_of(64))?,
             inj: f(4)?,
-            mixed: f(N)?,
-            y: f(N)?,
-            proj: f(12352)?,
-            conv: f(GC)?,
-            mix_out: f(4096)?,
-            q: f(4096)?,
-            att_a: f(2 * 4 * 8 * 256)?.max(g, 2 * WINDOW * ATTN_PARTS * 8 * 256 * F)?,
-            att_ml: f(2 * 4 * 16)?.max(g, 2 * WINDOW * ATTN_PARTS * 16 * F)?,
+            mixed: f(geo().n)?,
+            y: f(geo().n)?,
+            proj: f(z.gc() + z.val())?,
+            conv: f(z.gc())?,
+            mix_out: f(z.val())?,
+            q: f(z.heads * 256)?,
+            att_a: f(4 * z.heads * 256)?.max(g, WINDOW * ATTN_PARTS * z.heads * 256 * F)?,
+            att_ml: f(4 * z.heads * 2)?.max(g, WINDOW * ATTN_PARTS * z.heads * 2 * F)?,
             idx_y: f(640)?,
             idx_q: f(512)?,
             idx_sc: f(ctx / 4)?,
             idx_sel: f(512)?,
-            rlog: f(4 * 320)?,
-            sel: f(8)?,
-            wsel: f(9)?,
-            rows4: g.alloc(WINDOW * N * F)?,
-            moe_h: g.alloc(jobs * FF * 16 * F)?,
+            rlog: f(geo().n / 512 * z.router_rows())?,
+            sel: f(z.topk)?,
+            place: f(if z.flash { z.topk } else { 1 })?,
+            wsel: f(z.topk + 1)?,
+            rows4: g.alloc(WINDOW * geo().n * F)?,
+            moe_h: g.alloc(jobs * geo().ff * 16 * F)?,
             njobs: g.alloc(64)?,
             jexp: g.alloc(jobs * 4)?,
             jpair: g.alloc(jobs * 64)?,
-            rows: f(N / 2)?,
-            jx: g.alloc(jobs * (N / 2 + N / 64) * 16 * F)?,
-            jy: f(8 * N)?,
-            sh_gu: f(3 * FF)?,
-            sh_y: f(N)?,
-            xh: f(D / 2)?,
-            xs: f(D / 64)?,
+            rows: f(geo().n / 2)?,
+            jx: g.alloc(jobs * (geo().n / 2 + geo().n / 64) * 16 * F)?,
+            jy: f(z.topk * geo().n)?,
+            sh_gu: f(3 * geo().ff)?,
+            sh_y: f(geo().n)?,
+            xh: f(geo().d / 2)?,
+            xs: f(geo().d / 64)?,
         };
         let ple = if first {
             let many = |n: usize| (0..FEED).map(|_| Pinned::new(n)).collect::<Result<Vec<_>>>();
             Some(PleMem {
-                host_embd: many(chunk * N)?,
-                host_ple: many(chunk * N)?,
+                host_embd: many(chunk * geo().n)?,
+                host_ple: many(chunk * geo().n)?,
                 fed: (0..FEED).map(|_| g.event()).collect::<Result<_>>()?,
-                embd: f(N)?,
-                ple: f(N)?,
-                ple_tb: f(N)?,
-                proj: f(10240)?,
-                gated: f(D)?,
-                gn: f(D)?,
+                embd: f(geo().n)?,
+                ple: f(geo().n)?,
+                ple_tb: f(geo().n)?,
+                proj: f(geo().d + geo().n)?,
+                gated: f(geo().d)?,
+                gn: f(geo().d)?,
                 hist: new_hist(g)?,
             })
         } else {
@@ -1092,8 +1118,8 @@ impl Card {
         } else {
             let places = 0..parallel * INBOX;
             Some(Inbox {
-                buf: places.clone().map(|_| Pinned::new(chunk * D)).collect::<Result<_>>()?,
-                feat: if taps.as_ref().is_some_and(|t| t.before) { Some(places.clone().map(|_| Pinned::new(chunk * N)).collect::<Result<_>>()?) } else { None },
+                buf: places.clone().map(|_| Pinned::new(chunk * geo().d)).collect::<Result<_>>()?,
+                feat: if taps.as_ref().is_some_and(|t| t.before) { Some(places.clone().map(|_| Pinned::new(chunk * geo().n)).collect::<Result<_>>()?) } else { None },
                 taken: places.map(|_| g.event()).collect::<Result<_>>()?,
             })
         };
@@ -1108,12 +1134,12 @@ impl Card {
         };
         let sent = (0..parallel * INBOX).map(|_| g.event()).collect::<Result<_>>()?;
         let taps = match taps {
-            Some(w) => Some(TapMem { x: f(w.layers.len().max(1) * N)?, feat: f(N)?, own: f(N)?, w }),
+            Some(w) => Some(TapMem { x: f(w.layers.len().max(1) * geo().n)?, feat: f(geo().n)?, own: f(geo().n)?, w }),
             None => None,
         };
         let dflash = match dflash {
             Some(w) => {
-                let mut mask = vec![0.0; N];
+                let mut mask = vec![0.0; geo().n];
                 tables.embed(w.mask, &mut mask);
                 Some(Dflash::new(g, w, chunk, &mask, DRAFT_GROUPS * 64)?)
             }
@@ -1121,13 +1147,43 @@ impl Card {
         };
         Ok(Card { gpu, layers, caches, sc, ple, inbox, sent, head, mtp, taps, dflash, shares, tap: RefCell::new(None) })
     }
+    /// Gives what is left of the card's memory to the experts with a home in system RAM, every layer as many slots, and fills them.
+    fn open_slots(&mut self) -> Result<()> {
+        let homes = || self.layers.iter().chain(self.mtp.iter().map(|m| &m.w.layer)).filter_map(|l| l.moe.home.as_ref());
+        let each: usize = homes().map(|h| h.each()).sum();
+        if each == 0 {
+            return Ok(());
+        }
+        let (z, g) = (geo(), &self.gpu);
+        let slots = (g.mem()?.0.saturating_sub(SPARE) / each).min(z.experts);
+        ensure!(slots >= z.experts / 2, "card {} has room for {slots} of a layer's {} experts and needs half of them: use a smaller --ctx, --parallel, --snapshots or --chunk", g.dev, z.experts);
+        g.bind()?;
+        let all: Vec<i32> = (0..slots as i32).collect();
+        g.put(self.sc.sel.ptr, &all[..slots.min(self.sc.sel.bytes / 4)])?;
+        let warm = slots.min(self.sc.sel.bytes / 4) / z.topk * z.topk;
+        for l in self.layers.iter_mut().chain(self.mtp.iter_mut().map(|m| &mut m.w.layer)) {
+            let w = &mut l.moe;
+            let Some(h) = &mut w.home else { continue };
+            h.slots = slots;
+            let (gb, db) = (slots * h.gw * 4, slots * h.dw * 4);
+            (w.gate.buf, w.up.buf, w.down.buf) = (g.alloc(gb)?, g.alloc(gb)?, g.alloc(db)?);
+            let mut books = vec![0i32; 4 + 5 * z.experts];
+            books[4..][..z.experts].fill(-1); // no expert has a slot,
+            books[4 + 2 * z.experts..][..z.experts].fill(-1); // no slot an expert
+            h.books = g.upload(&books)?;
+            let p = Pass { g, sc: &self.sc, t: warm / z.topk, tb: 1, tbs: 1, pos: 0 };
+            p.fetch(w, 0)?;
+        }
+        eprintln!("card {}: room for {slots} of each layer's {} experts", g.dev, z.experts);
+        Ok(())
+    }
     /// Memory for one more conversation.
     fn part(&self, cfg: &Config, ctx: usize) -> Result<Part> {
         let g = &self.gpu;
         Ok(Part {
             caches: self.layers.iter().map(|l| Cache::new(g, cfg.attn[l.index], ctx)).collect::<Result<_>>()?,
             hist: self.ple.as_ref().map(|_| new_hist(g)).transpose()?,
-            mtp: self.mtp.as_ref().map(|_| Ok::<_, anyhow::Error>((Cache::new(g, true, ctx)?, g.zeros(D * F)?, 0))).transpose()?,
+            mtp: self.mtp.as_ref().map(|_| Ok::<_, anyhow::Error>((Cache::new(g, true, ctx)?, g.zeros(geo().d * F)?, 0))).transpose()?,
             rings: self.dflash.as_ref().map(|_| dflash::Rings::new(g)).transpose()?,
         })
     }
@@ -1196,13 +1252,13 @@ impl MtpMem {
         let i = self.next % MTP_FEED;
         self.next += 1;
         self.fed[i].wait()?;
-        let h = &mut self.host[i][..t * N];
+        let h = &mut self.host[i][..t * geo().n];
         if t < 8 || pool.current_num_threads() == 1 {
-            h.chunks_exact_mut(N).enumerate().for_each(|(i, o)| f(i, o));
+            h.chunks_exact_mut(geo().n).enumerate().for_each(|(i, o)| f(i, o));
         } else {
-            pool.install(|| h.par_chunks_exact_mut(N).enumerate().for_each(|(i, o)| f(i, o)));
+            pool.install(|| h.par_chunks_exact_mut(geo().n).enumerate().for_each(|(i, o)| f(i, o)));
         }
-        g.send(self.e.ptr, &self.host[i][..t * N])?;
+        g.send(self.e.ptr, &self.host[i][..t * geo().n])?;
         g.record(&self.fed[i])
     }
     /// The draft after the call's i-th token and its share, to `h_best`.
@@ -1244,7 +1300,8 @@ impl Pass<'_> {
         self.combine(&l.hc_mix, mode)?;
         self.hc(&l.hc_mix)?;
         if let Some((m, k)) = tap {
-            launch!(self.g, "df_tap", (32, self.tbs), 64; &self.sc.mixed, &m.x, self.tb, m.w.layers.len(), k)?;
+            let (name, from) = if dflash::shape().mean { ("df_tap_mean", &self.sc.res) } else { ("df_tap", &self.sc.mixed) };
+            launch!(self.g, name, (geo().n / 64, self.tbs), 64; from, &m.x, self.tb, m.w.layers.len(), k)?;
         }
         match (&l.mixer, cache) {
             (Mixer::Gdn(w), Cache::Gdn { s, conv, inp }) => self.gdn(w, s, conv, inp, flip, tail)?,
@@ -1270,11 +1327,13 @@ impl Pass<'_> {
             return self.mm_half(m, groups, segs, tbs, y);
         }
         let waves = match self.tb {
+            1 | 4 | 8 if geo().flash && sbs % 10 == 0 => 10,
             1 | 4 | 8 if sbs % 8 == 0 => 8,
             1 => 4,
             4 | 8 if sbs % 4 == 0 => 4,
             4 => 2,
             16 if sbs % 4 == 0 => 4,
+            16 if geo().flash && sbs % 5 == 0 => 5,
             _ => 1,
         };
         // up to 2048 rows: more waves, half the columns each
@@ -1287,23 +1346,25 @@ impl Pass<'_> {
     }
     /// y = m . the input the last product had, for prompts.
     fn mm_half(&self, m: &Mat, groups: usize, segs: usize, tbs: usize, y: u64) -> Result<()> {
+        if m.cols == 640 {
+            return launch!(self.g, &format!("mh_{}_2_5", m.ty), (tbs, groups), 128; &m.buf, &self.sc.xh, &self.sc.xs, y, m.cols, 1, groups);
+        }
         let sbs = m.cols / segs / 256;
-        let waves = if sbs % 4 == 0 { 4 } else if sbs % 2 == 0 { 2 } else { 1 };
+        let waves = if geo().flash && sbs % 5 == 0 { 5 } else if sbs % 4 == 0 { 4 } else if sbs % 2 == 0 { 2 } else { 1 };
         launch!(self.g, &format!("mh_{}_{waves}", m.ty), (tbs, groups * segs), 64 * waves; &m.buf, &self.sc.xh, &self.sc.xs, y, m.cols / segs, segs, groups)
     }
     /// Another product of the input the last one had.
     fn mm_same(&self, m: &Mat, x: u64, y: u64) -> Result<()> {
         if self.tb == 16 { self.mm_half(m, m.groups, 1, self.tbs, y) } else { self.mm(m, 1, x, y) }
     }
-    /// As `mm`, but may leave 4 partial sums, each over a quarter of 2048 columns: a small product of few tokens is faster
-    /// so. Returns how many, 1 or 4.
+    /// As `mm`, but may leave partial sums, each over 512 columns: a small product of few tokens is faster so. Returns how many.
     fn mm_parts(&self, m: &Mat, x: u64, y: u64) -> Result<usize> {
-        if self.tb == 16 || m.cols != 2048 || !matches!(m.ty, 0 | 8 | 30) {
+        if self.tb == 16 || m.cols != geo().n || !matches!(m.ty, 0 | 8 | 30) {
             self.mm(m, 1, x, y)?;
             return Ok(1);
         }
-        launch!(self.g, &format!("mf_{}_{}_8_1", m.ty, self.tb), (m.groups * 4, 1), 512; &m.buf, x, y, 512usize, 4usize, m.groups)?;
-        Ok(4)
+        launch!(self.g, &format!("mf_{}_{}_8_1", m.ty, self.tb), (m.groups * (geo().n / 512), 1), 512; &m.buf, x, y, 512usize, geo().n / 512, m.groups)?;
+        Ok(geo().n / 512)
     }
     /// Each token's best of n logits into `best`, and the probability token `share` (-1: none) gives its best.
     fn argmax(&self, v: &Buf, n: usize, share: i32, best: &Buf) -> Result<()> {
@@ -1318,7 +1379,7 @@ impl Pass<'_> {
             return self.mm(fc, 1, m.x.ptr, m.feat.ptr);
         }
         self.mm(fc, 1, m.x.ptr, m.own.ptr)?;
-        launch!(self.g, "df_add", (self.tbs * self.tb * N / 1024, 1), 256; &m.feat, &m.own)
+        launch!(self.g, "df_add", (self.tbs * self.tb * geo().n / 1024, 1), 256; &m.feat, &m.own)
     }
     /// 1 when the pass's tokens may be taken back.
     fn spec(&self) -> i32 {
@@ -1326,34 +1387,50 @@ impl Pass<'_> {
     }
     fn combine(&self, next: &Hc, mode: i32) -> Result<()> {
         let s = self.sc;
-        launch!(self.g, &self.k("hc_combine"), (8, self.tbs), 256; &s.res, &s.y, &s.inj, &next.norm, &s.xr, &s.ssq, mode)
+        launch!(self.g, &self.k("hc_combine"), (8, self.tbs), geo().n / 8; &s.res, &s.y, &s.inj, &next.norm, &s.xr, &s.ssq, mode)
     }
     /// The mixer's input from the residual: `mixed`, and the weights `inj` its output goes back with.
     fn hc(&self, w: &Hc) -> Result<()> {
         let s = self.sc;
         self.mm(&w.down, 4, s.xr.ptr, s.hc_p.ptr)?;
+        // where the products with `inject` are, and how many rows a stream has there
+        let (inj, rows) = match &w.inject {
+            Some(m) => {
+                if self.tb == 16 { self.mm_half(m, m.groups, 4, self.tbs, s.hc_i.ptr)? } else { self.mm(m, 4, s.xr.ptr, s.hc_i.ptr)? }
+                (s.hc_i.ptr, 64)
+            }
+            None => (s.hc_p.f((320 - 64) * self.tb), 320),
+        };
         if self.tb == 16 {
-            launch!(self.g, "hc_lo", (self.tbs, 1), 256; &s.hc_p, &s.ssq, &s.xh, &s.xs, &s.inj)?;
-            return launch!(self.g, &format!("hc_mix_{}", w.up.ty), (self.tbs, 32), 256; &w.up.buf, &s.xh, &s.xs, &s.xr, &s.ssq, &s.mixed);
+            launch!(self.g, "hc_lo", (self.tbs, 1), geo().lr; &s.hc_p, inj, rows, &s.ssq, &s.xh, &s.xs, &s.inj)?;
+            return launch!(self.g, &format!("hc_mix_{}", w.up.ty), (self.tbs, geo().n / 64), 256; &w.up.buf, &s.xh, &s.xs, &s.xr, &s.ssq, &s.mixed);
         }
         let block = if w.up.ty == 8 && self.spec() == 1 { 512 } else { 256 };
-        launch!(self.g, &format!("hc_up_{}_{}", w.up.ty, self.tb), (32, self.tbs), block; &w.up.buf, &s.hc_p, &s.xr, &s.ssq, &s.mixed, &s.inj, &s.rows4)
+        launch!(self.g, &format!("hc_up_{}_{}", w.up.ty, self.tb), (geo().n / 64, self.tbs), block; &w.up.buf, &s.hc_p, inj, rows, &s.xr, &s.ssq, &s.mixed, &s.inj, &s.rows4)
     }
     fn gdn(&self, w: &Gdn, st: &Buf, conv: &[Buf; 2], inp: &[Buf; 2], flip: usize, tail: Tail) -> Result<()> {
         let (s, new, spec) = (self.sc, flip ^ 1, self.spec());
         let c = if self.tb == 16 { &s.conv } else { &inp[new] };
         self.mm(&w.qkvz, 1, s.mixed.ptr, s.proj.ptr)?;
-        launch!(self.g, &self.k("gdn_conv"), (65, self.tbs), 128; &s.proj, &w.conv, &conv[flip], &conv[new], c, self.t, tail.off, spec)?;
+        let (vh, qkvz) = (geo().vheads, geo().conv() + geo().val());
+        let (ba, rows) = match &w.ba {
+            Some(m) => {
+                self.mm_same(m, s.mixed.ptr, s.ba.ptr)?;
+                (s.ba.ptr, m.groups * 64)
+            }
+            None => (s.proj.f(qkvz * self.tb), w.qkvz.groups * 64),
+        };
+        launch!(self.g, &self.k("gdn_conv"), (33 + vh, self.tbs), 128; &s.proj, ba, rows, &w.conv, &conv[flip], &conv[new], c, self.t, tail.off, spec)?;
         if self.tb == 16 {
             if tail.pending > 0 {
                 let i = &inp[flip];
-                launch!(self.g, "gdn_core_1", (32, 1), 128; st, i, tail.pending, i, &s.proj, &w.dt, &w.a, &w.norm, &s.mix_out, 0, 0)?;
+                launch!(self.g, "gdn_core_1", (vh, 1), 128; st, i, tail.pending, i, &s.proj, &w.dt, &w.a, &w.norm, &s.mix_out, 0, 0)?;
             }
-            launch!(self.g, "gdn_scan", (64, 1), 256; st, c, &w.dt, &w.a, &s.mix_out, self.t)?;
-            launch!(self.g, "gdn_norm", (32, self.tbs), 128; &s.mix_out, &s.proj, &w.norm, &s.xh, &s.xs, self.t)?;
+            launch!(self.g, "gdn_scan", (2 * vh, 1), 256; st, c, &w.dt, &w.a, &s.mix_out, self.t)?;
+            launch!(self.g, "gdn_norm", (vh, self.tbs), 128; &s.mix_out, &s.proj, &w.norm, &s.xh, &s.xs, self.t)?;
             return self.mm_half(&w.out, w.out.groups, 1, self.tbs, s.y.ptr);
         }
-        launch!(self.g, &self.k("gdn_core"), (32, 1), 128; st, &inp[flip], tail.pending, c, &s.proj, &w.dt, &w.a, &w.norm, &s.mix_out, self.t, spec)?;
+        launch!(self.g, &self.k("gdn_core"), (vh, 1), 128; st, &inp[flip], tail.pending, c, &s.proj, &w.dt, &w.a, &w.norm, &s.mix_out, self.t, spec)?;
         self.mm(&w.out, 1, s.mix_out.ptr, s.y.ptr)
     }
     /// Queries, and the tokens' entries in the attention's caches.
@@ -1361,7 +1438,7 @@ impl Pass<'_> {
         let (s, t, pos) = (self.sc, self.t, self.pos);
         self.mm(&w.qkv, 1, s.mixed.ptr, s.proj.ptr)?;
         self.mm_same(&w.idx, s.mixed.ptr, s.idx_y.ptr)?;
-        launch!(self.g, &self.k("attn_prep"), (20, t), 64; &s.proj, &w.q_norm, &w.k_norm, &s.q, k, v, pos)?;
+        launch!(self.g, &self.k("attn_prep"), (geo().heads + 4, t), 64; &s.proj, &w.q_norm, &w.k_norm, &s.q, k, v, pos)?;
         launch!(self.g, &self.k("idx_prep"), (5, t), 64; &s.idx_y, &w.idx_q_norm, &w.idx_k_norm, &s.idx_q, raw, pool, pos)
     }
     fn attn(&self, w: &Attn, k: &Buf, v: &Buf, raw: &Buf, pool: &Buf) -> Result<()> {
@@ -1374,8 +1451,8 @@ impl Pass<'_> {
             launch!(self.g, "idx_sel", (t, 1), 1024; &s.idx_sc, stride, &s.idx_sel, pos)?;
         }
         let parts = if t <= WINDOW { ATTN_PARTS } else { 4 };
-        launch!(self.g, "attn", (2 * parts, t), 64; &s.q, k, v, &s.idx_sel, pos, parts, &s.att_a, &s.att_ml)?;
-        launch!(self.g, &self.k("attn_fin"), (16, t), 64; &s.att_a, &s.att_ml, &s.proj, &s.mix_out, parts)?;
+        launch!(self.g, "attn", (geo().head_groups * parts, t), 64; &s.q, k, v, &s.idx_sel, pos, parts, &s.att_a, &s.att_ml)?;
+        launch!(self.g, &self.k("attn_fin"), (geo().heads, t), 64; &s.att_a, &s.att_ml, &s.proj, &s.mix_out, parts)?;
         self.mm(&w.out, 1, s.mix_out.ptr, s.y.ptr)
     }
     fn route(&self, w: &Moe) -> Result<()> {
@@ -1385,8 +1462,9 @@ impl Pass<'_> {
     }
     fn record_moe(&self, layer: usize, w: &Moe, tap: &mut Vec<MoeTap>) -> Result<()> {
         let (s, t, tb, padded) = (self.sc, self.t, self.tb, self.tbs * self.tb);
-        let mut sel = vec![0i32; t * 8];
-        let (mut router, mut input, mut output) = (vec![0f32; padded * 320], vec![0f32; padded * N], vec![0f32; padded * N]);
+        let k = geo().topk;
+        let mut sel = vec![0i32; t * k];
+        let (mut router, mut input, mut output) = (vec![0f32; padded * geo().router_rows()], vec![0f32; padded * geo().n], vec![0f32; padded * geo().n]);
         self.g.get(&mut sel, s.sel.ptr)?;
         self.mm(&w.router, 1, s.mixed.ptr, s.rlog.ptr)?;   // whole sums: `route` may have used partial ones
         self.g.get(&mut router, s.rlog.ptr)?;
@@ -1398,22 +1476,32 @@ impl Pass<'_> {
             tap.push(MoeTap {
                 token: self.pos + i,
                 layer,
-                sel: sel[i * 8..][..8].to_vec(),
-                router: row(&router, 320, 256),
-                input: row(&input, N, N),
-                output: row(&output, N, N),
+                sel: sel[i * k..][..k].to_vec(),
+                router: row(&router, geo().router_rows(), geo().experts),
+                input: row(&input, geo().n, geo().n),
+                output: row(&output, geo().n, geo().n),
             });
         }
         Ok(())
+    }
+    /// For experts that take turns on the card: copies those of the pass's picks that have no slot, and returns where every pick's
+    /// expert is. Picks beyond what the slots hold get theirs in the next round.
+    fn fetch(&self, w: &Moe, round: usize) -> Result<u64> {
+        let (Some(h), s) = (&w.home, self.sc) else { return Ok(self.sc.sel.ptr) };
+        launch!(self.g, "cache_plan", (1, 1), geo().experts; &s.sel, &s.place, &h.books, h.slots, self.t * geo().topk, round)?;
+        launch!(self.g, "cache_fetch", (FETCHERS, 1), 256; &h.books, h.ram.as_ptr() as u64, &w.gate.buf, &w.up.buf, &w.down.buf, h.gw, h.dw)?;
+        Ok(s.place.ptr)
     }
     /// On all cards with `team`.
     fn moe_few(&self, w: &Moe, layer: usize, team: Option<&Team>) -> Result<()> {
         let (s, t, tb) = (self.sc, self.t, self.tb);
         self.route(w)?;
+        let sel = self.fetch(w, 0)?;
+        let (picks, frg, ng, gub) = (geo().topk + 1, geo().ff / 64, geo().n / 64, geo().n / 4);
         let sh_up = w.sh_gu.buf.ptr + w.sh_up_off;
         if tb > 1 {
             let (gu, down) = (format!("moe_guw_{}_{}", w.gate.ty, w.sh_gu.ty), format!("moe_downw_{}_{}", w.down.ty, w.sh_down.ty));
-            let jobs = 8 * t + t.div_ceil(4);
+            let jobs = geo().topk * t + t.div_ceil(4);
             if let Some(m) = team {
                 let (x, p) = (m.x, m.cards);
                 let seq = x.seq.get().wrapping_add(1);
@@ -1434,37 +1522,41 @@ impl Pass<'_> {
                 launch!(self.g, &down, (32, jobs), 128; &w.down.buf, &w.sh_down.buf, &s.sel, &s.moe_h, &s.jy, t)?;
                 return launch!(self.g, "share_all", (t, 1), 512; &s.jy, &s.sel, &s.wsel, tb, p, m.home, boxes, BOX, flags, FLAG, seq, bad, &s.y);
             }
-            launch!(self.g, &gu, (jobs * 8, 1), 512; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, sh_up, &s.sel, &s.rows4, &s.moe_h, t)?;
-            launch!(self.g, &down, (32, jobs), 128; &w.down.buf, &w.sh_down.buf, &s.sel, &s.moe_h, &s.jy, t)?;
-            return launch!(self.g, "moe_sumw", (32, t), 64; &s.jy, &s.wsel, &s.y, tb);
+            launch!(self.g, &gu, (jobs * frg, 1), gub; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, sh_up, sel, &s.rows4, &s.moe_h, t)?;
+            launch!(self.g, &down, (ng, jobs), 128; &w.down.buf, &w.sh_down.buf, sel, &s.moe_h, &s.jy, t)?;
+            return launch!(self.g, "moe_sumw", (ng, t), 64; &s.jy, &s.wsel, &s.y, tb);
         }
-        launch!(self.g, &format!("moe_gu1_{}_{}", w.gate.ty, w.sh_gu.ty), (9 * 8, 1), 512; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, sh_up, &s.sel, &s.mixed, &s.moe_h)?;
-        launch!(self.g, &format!("moe_down1_{}_{}", w.down.ty, w.sh_down.ty), (32, 1), 576; &w.down.buf, &w.sh_down.buf, &s.sel, &s.wsel, &s.moe_h, &s.y)
+        launch!(self.g, &format!("moe_gu1_{}_{}", w.gate.ty, w.sh_gu.ty), (picks * frg, 1), gub; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, sh_up, sel, &s.mixed, &s.moe_h)?;
+        launch!(self.g, &format!("moe_down1_{}_{}", w.down.ty, w.sh_down.ty), (ng, 1), 64 * picks; &w.down.buf, &w.sh_down.buf, sel, &s.wsel, &s.moe_h, &s.y)
     }
     fn moe_many(&self, w: &Moe) -> Result<()> {
         let (s, t) = (self.sc, self.t);
         self.route(w)?;
+        let (picks, ng, frg) = (t * geo().topk, geo().n / 64, geo().ff / 64);
         // at most this many jobs of 16; a block past the real count leaves at once
-        let jobs = t / 2 + (t * 8).min(256);
-        launch!(self.g, "moe_jobs", (1, 1), 256; &s.sel, t, &s.njobs, &s.jexp, &s.jpair)?;
+        let jobs = picks / 16 + picks.min(geo().experts);
         // `route` has left `mixed` in 16 bits
-        let (js, hs) = (s.jx.ptr + (jobs * N * 16 * 2) as u64, s.moe_h.ptr + (jobs * FF * 16 * 2) as u64);
-        launch!(self.g, "to_rows16", (N / 64, self.tbs), 64; &s.xh, &s.rows, N)?;
-        launch!(self.g, "moe_gather", (32, jobs), 64; &s.rows, &s.xs, &s.njobs, &s.jpair, &s.jx, js)?;
-        launch!(self.g, &format!("moe_gu16_{}", w.gate.ty), (8, jobs), 256; &w.gate.buf, &w.up.buf, &s.njobs, &s.jexp, &s.jpair, &s.jx, js, &s.moe_h, hs)?;
-        launch!(self.g, &format!("moe_down16_{}", w.down.ty), (32, jobs), 64; &w.down.buf, &s.njobs, &s.jexp, &s.jpair, &s.moe_h, hs, &s.jy)?;
-        let h = s.sh_gu.f(self.tbs * 16 * 2 * FF);
+        let (js, hs) = (s.jx.ptr + (jobs * geo().n * 16 * 2) as u64, s.moe_h.ptr + (jobs * geo().ff * 16 * 2) as u64);
+        launch!(self.g, "to_rows16", (ng, self.tbs), 64; &s.xh, &s.rows, geo().n)?;
+        for round in 0..if w.home.is_some() { 2 } else { 1 } {
+            let sel = self.fetch(w, round)?;
+            launch!(self.g, "moe_jobs", (1, 1), geo().experts; sel, t, &s.njobs, &s.jexp, &s.jpair)?;
+            launch!(self.g, "moe_gather", (ng, jobs), 64; &s.rows, &s.xs, &s.njobs, &s.jpair, &s.jx, js)?;
+            launch!(self.g, &format!("moe_gu16_{}", w.gate.ty), (frg, jobs), 256; &w.gate.buf, &w.up.buf, &s.njobs, &s.jexp, &s.jpair, &s.jx, js, &s.moe_h, hs)?;
+            launch!(self.g, &format!("moe_down16_{}", w.down.ty), (ng, jobs), 64; &w.down.buf, &s.njobs, &s.jexp, &s.jpair, &s.moe_h, hs, &s.jy)?;
+        }
+        let h = s.sh_gu.f(self.tbs * 16 * 2 * geo().ff);
         self.mm_same(&w.sh_gu, s.mixed.ptr, s.sh_gu.ptr)?;
-        launch!(self.g, "swiglu16", (8, self.tbs), 64; &s.sh_gu, h)?;
+        launch!(self.g, "swiglu16", (frg, self.tbs), 64; &s.sh_gu, h)?;
         self.mm(&w.sh_down, 1, h, s.sh_y.ptr)?;
-        launch!(self.g, "moe_sum16", (32, self.tbs), 64; &s.jy, &s.sh_y, &s.wsel, &s.y, t)
+        launch!(self.g, "moe_sum16", (ng, self.tbs), 64; &s.jy, &s.sh_y, &s.wsel, &s.y, t)
     }
     fn ple(&self, w: &Ple, m: &PleMem, flip: usize, tail: Tail) -> Result<()> {
         let (s, t) = (self.sc, self.t);
-        launch!(self.g, &self.k("to_tb"), (N / 64, self.tbs), 64; &m.ple, &m.ple_tb, N, t)?;
+        launch!(self.g, &self.k("to_tb"), (geo().n / 64, self.tbs), 64; &m.ple, &m.ple_tb, geo().n, t)?;
         self.mm(&w.kv, 1, m.ple_tb.ptr, m.proj.ptr)?;
         launch!(self.g, &self.k("ple_gate"), (4, t), 64; &m.proj, &s.res, &w.norm_key, &w.norm_query, &w.norm_conv, &m.gated, &m.gn)?;
-        launch!(self.g, &self.k("ple_conv"), (D / 64, t), 64; &m.gated, &m.gn, &w.conv, &m.hist[flip], &m.hist[flip ^ 1], &s.res, t, tail.skip, self.spec())
+        launch!(self.g, &self.k("ple_conv"), (geo().d / 64, t), 64; &m.gated, &m.gn, &w.conv, &m.hist[flip], &m.hist[flip ^ 1], &s.res, t, tail.skip, self.spec())
     }
     /// The draft layer's residual from T embeddings in `e` and the hidden states before them: rows of `res`, stored in
     /// blocks of from.0 tokens, beginning at row from.1 (-1: `h0`, then row 0).
@@ -1474,7 +1566,7 @@ impl Pass<'_> {
     }
     /// Keeps the hidden state of the pass's last token.
     fn mtp_last(&self, m: &MtpMem) -> Result<()> {
-        launch!(self.g, "take_row", (D / 64, 1), 64; &self.sc.res, self.tb, self.t - 1, &m.h0)
+        launch!(self.g, "take_row", (geo().d / 64, 1), 64; &self.sc.res, self.tb, self.t - 1, &m.h0)
     }
     /// Takes the tokens the model has just read into the draft layer's cache: its attention's inputs, no more.
     fn mtp_read(&self, m: &MtpMem) -> Result<()> {

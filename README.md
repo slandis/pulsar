@@ -1,7 +1,8 @@
 # vega-moe
 
 An inference engine and OpenAI-compatible server in Rust and HIP for AMD gfx900 cards (Radeon Instinct MI25, Radeon Pro
-WX 9100). It runs Qwen4-35B-A3B, splits it over the installed cards, and keeps the 10.7 GiB engram table in system RAM.
+WX 9100). It runs Qwen4-35B-A3B and Qwen3.8-Flash-Next, splits them over the installed cards, and keeps the engram table
+(10.7 and 26.8 GiB) in system RAM. Flash-Next's experts live in system RAM too and take turns on the cards.
 
 ## Build and run
 
@@ -17,6 +18,8 @@ Needs Rust, `hipcc` and the HIP runtime. rocBLAS is not used.
     vega-moe draft-log -m MODEL_DIR --dflash FILE        # every drafter's guesses at every position, to choose rules from
     vega-moe tokenize -m MODEL_DIR < texts.json
 
+Qwen3.8-Flash-Next has its draft layer in a file of its own: add `--mtp mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf`.
+
 `--gpus all` ignores `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES`; without `--gpus` they apply. Other options:
 `--ctx`, `--chunk`, `--snapshots`, `--drafts 0` (no drafting), `--lookup 0` (no copying), `--engram-mmap` (leave the table in its file, in the page cache), `--threads N` (CPU threads that prepare the input, 8 by default; loading uses every core), `--low-cpu` (sleep while waiting for the cards); for `serve` also
 `--host`, `--port`, `--api-key`, `--parallel N` (requests worked on at once, 1 by default), `--shared-chunk`. `VEGA_PROFILE=1` with `bench` prints the time of every kernel.
@@ -27,7 +30,14 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
 
 - Each card holds a contiguous run of layers, chosen so that the fullest card holds as little as possible. While a prompt
   is read the cards overlap on successive chunks; a single token passes through them in turn.
-- With 3 or more cards, a window runs its experts on all of them at once (`kernels/share.h`). Each card also holds its share
+- Qwen3.8-Flash-Next: all 512 experts of every layer (56 GiB in the UD-IQ4_XS file) are kept in pinned system RAM, and every
+  layer has room for some of them on its card, about 60% with 3 cards. A kernel compares the router's picks with what is there,
+  gives the missing ones the places of those unused for longest, and another copies them from system RAM (`kernels/cache.h`).
+  The CPU takes no part, so passes are still handed out ahead. A prompt step that picks more experts than there are places
+  does its work in two rounds, for which the places must hold half of the experts. They get the memory that is left after
+  everything else: a longer `--ctx`, `--parallel` and `--snapshots` take from them. The kernels are compiled once for each
+  model's sizes, and the model chooses at load (`Geo` in `src/model.rs`). Its experts are not split between the cards.
+- With 3 or more cards, a window of Qwen4-35B-A3B runs its experts on all of them at once (`kernels/share.h`). Each card also holds its share
   of the other cards' experts, 4.3 to 4.6 GiB with 3 cards. The layer's card posts the tokens in host memory and raises a
   flag, the others wait for it in a kernel and post their sums back: about 25 us a round trip for one token, where HIP's
   copies and events take 45 between two cards. Single tokens are not split: a third of the experts takes over half the
@@ -173,9 +183,37 @@ tokens, 8832 tokens of documents and code cost 1.7721 nats each, against 1.7707 
 0.0017; `vega-moe score FILE` measures this). `vega-moe verify` checks that no sum of the model can overflow.
 Loading takes about 14 s with them split, 8 s without.
 
+### Qwen3.8-Flash-Next
+
+UD-IQ4_XS, 3x WX 9100 at 170 W, draft layer Q4_K_M, context 65536: room for 308 to 328 of each layer's 512 experts. Writing,
+tokens/s, up to 256 tokens a prompt (`vega-moe drafts`):
+
+| prompt | no drafts | draft layer and copying | with DFlash 2 (Q8_0) as well |
+|---|---|---|---|
+| story | 33 | 44 | 42 |
+| explanation | 34 | 48 | 44 |
+| code | 33 | 56 | 56 |
+| arithmetic | 33 | 57 | 63 |
+| JSON | 33 | 63 | 66 |
+| Chinese prose | 32 | 35 | 34 |
+| **new text, all** | 33 | 49 | 48 |
+| rename in a file | 32 | 74 | 74 |
+| extend a class | 34 | 73 | 79 |
+| summary of a document | 34 | 52 | 49 |
+| quotes from a document | 31 | 54 | 52 |
+| **repeating text, all** | 33 | 63 | 62 |
+
+DFlash 2 is no faster overall here, and the draft layer's Q8_0 file no better than Q4_K_M. Single runs. Reading takes 309, 702
+and 763 tokens/s for prompts of 128, 1024 and 4096 tokens. With `--parallel 4` (18432 tokens of context each) one request
+alone writes 47 tokens/s, two together 77 and four 115. Loading takes about a minute.
+
+Greedy answers against llama.cpp on the CPU: the same to the last token after prompts of 1496 and 5550 tokens; three short
+prompts part at a choice where llama.cpp's own probabilities are close, or where it was not allowed to end its answer.
+
 ## Limits
 
-- Only the geometry of Qwen4-35B-A3B; other models are refused at load. At least two 16 GB cards.
+- Only the sizes of Qwen4-35B-A3B and Qwen3.8-Flash-Next; other models are refused at load. At least two 16 GB cards for
+  the first; the second has been run with three, and needs about 90 GiB of free system RAM.
 - One request at a time unless `--parallel` says otherwise; more wait in a queue.
 - Text only: the vision file (mmproj) is not used.
 

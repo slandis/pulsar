@@ -32,7 +32,8 @@ struct ModelArgs {
     /// ROCR_VISIBLE_DEVICES leave visible
     #[arg(long)]
     gpus: Option<String>,
-    /// Context in tokens. Default: what fits, at most 131072
+    /// Context in tokens. Default: what fits, at most 131072; with Qwen3.8-Flash-Next at most 65536, as a longer one takes
+    /// the place of experts on the cards
     #[arg(short, long)]
     ctx: Option<usize>,
     /// Prompt tokens read at a time (a multiple of 16)
@@ -66,6 +67,9 @@ struct ModelArgs {
     /// A DFlash 2 drafter made for the model (a GGUF): guesses up to 7 tokens in one go
     #[arg(long)]
     dflash: Option<PathBuf>,
+    /// The model's draft layer (MTP) where it comes in a file of its own, as with Qwen3.8-Flash-Next
+    #[arg(long)]
+    mtp: Option<PathBuf>,
     /// Run it where the model's draft layer gives its own first draft at least this chance
     #[arg(long, default_value_t = 0.8)]
     dflash_from: f32,
@@ -163,6 +167,9 @@ enum Cmd {
         /// Only those checks, not the reference's streams
         #[arg(long)]
         paths_only: bool,
+        /// Only the check of the --dflash drafter's kernels
+        #[arg(long)]
+        dflash_only: bool,
     },
     /// How well the model predicts a text file after reading what comes before (mean -ln p a token; lower is better)
     Score {
@@ -225,13 +232,15 @@ fn open_gpus(m: &ModelArgs) -> Result<Vec<hip::Gpu>> {
 }
 
 fn load(m: &ModelArgs, parallel: usize) -> Result<(gguf::Gguf, engine::Engine)> {
-    let gpus = open_gpus(m)?;
     let g = gguf::Gguf::open(&m.model)?;
+    model::choose(&g)?;
+    let gpus = open_gpus(m)?;
     let opt = engine::Options { max_ctx: m.ctx, chunk: m.chunk, engram_in_ram: !m.engram_mmap, threads: m.threads as usize, low_cpu: m.low_cpu, snapshots: m.snapshots, parallel, drafts: m.drafts as usize, draft_min: m.draft_min, draft_gain: m.draft_gain, lookup: m.lookup as usize, block_from: m.dflash_from, split_from: m.split_from.unwrap_or(if parallel > 1 { 0 } else { 2 }) };
     ensure!(m.dflash.is_none() || m.drafts > 0, "--dflash works together with the model's draft layer: --drafts must not be 0");
     let df = m.dflash.as_deref().map(gguf::Gguf::open).transpose()?;
+    let mg = if m.drafts > 0 { m.mtp.as_deref().map(gguf::Gguf::open).transpose()? } else { None };
     let t0 = std::time::Instant::now();
-    let e = engine::Engine::load(&g, df.as_ref(), gpus, &opt)?;
+    let e = engine::Engine::load(&g, mg.as_ref(), df.as_ref(), gpus, &opt)?;
     eprintln!("loaded in {:.1} s", t0.elapsed().as_secs_f64());
     Ok((g, e))
 }
@@ -320,17 +329,22 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Verify { m } => {
+            let g = gguf::Gguf::open(&m.model)?;
+            model::choose(&g)?;
             let gpu = &open_gpus(&m)?[0];
-            check::kernels(&gguf::Gguf::open(&m.model)?, gpu)?;
+            check::kernels(&g, gpu)?;
             check::speed(gpu)
         }
-        Cmd::Compare { m, reference, lengths, paths_only } => {
+        Cmd::Compare { m, reference, lengths, paths_only, dflash_only } => {
             let (g, mut e) = load(&m, 1)?;
             if let Some(d) = &m.dflash {
                 let (d, text) = (gguf::Gguf::open(d)?, tokenizer::Tokenizer::new(&g)?.encode(&check::DOC.repeat(9)));
                 for start in [1, 300, 2600, 9000] {
                     check::dflash(&mut e, &d, &text, start)?;
                 }
+            }
+            if dflash_only {
+                return Ok(());
             }
             if !paths_only {
                 check::compare(&mut e, &reference)?;

@@ -1,7 +1,7 @@
-//! The host side of the engram (per-layer n-gram embedding): the 10.7 GiB table stays in system RAM; 16 rows a token
+//! The host side of the engram (per-layer n-gram embedding): the table (10.7 GiB, or 26.8) stays in system RAM; 16 rows a token
 //! are picked by a hash of the last three tokens and sent to the card as floats. Token embeddings live here too.
 use crate::gguf::{Gguf, Ty};
-use crate::model::{Config, N};
+use crate::model::{Config, geo};
 use crate::pack::dequant_row;
 use anyhow::{Context, Result, ensure};
 use memmap2::{Mmap, MmapMut, MmapOptions};
@@ -12,7 +12,6 @@ use std::os::unix::fs::FileExt;
 use std::time::Instant;
 
 const TABLE: &str = "per_layer_token_embd.weight";
-const ROW: usize = 128;
 
 enum Mem {
     Ram(MmapMut),
@@ -36,7 +35,7 @@ impl Tables {
     /// hold what is used.
     pub fn load(g: &Gguf, cfg: &Config, in_ram: bool) -> Result<Self> {
         let t = g.tensor(TABLE)?;
-        ensure!(t.cols == ROW, "{TABLE} has rows of {}, expected {ROW}", t.cols);
+        ensure!(t.cols == geo().ple_row, "{TABLE} has rows of {}, expected {}", t.cols, geo().ple_row);
         let (path, off, len) = g.locate(TABLE)?;
         let f = File::open(path)?;
         let table = if in_ram {
@@ -52,7 +51,7 @@ impl Tables {
             m.advise(memmap2::Advice::Random)?;
             Mem::File(m, off)
         };
-        let e = g.shaped("token_embd.weight", N, cfg.vocab)?;
+        let e = g.shaped("token_embd.weight", geo().n, cfg.vocab)?;
         let s = Tables {
             table,
             table_ty: t.ty,
@@ -87,27 +86,27 @@ impl Tables {
     }
     /// One token's embedding, N floats.
     pub fn embed(&self, t: i32, out: &mut [f32]) {
-        let n = self.embd_ty.row_bytes(N);
+        let n = self.embd_ty.row_bytes(geo().n);
         dequant_row(self.embd_ty, &self.embd[t as usize * n..][..n], out);
     }
     /// Embeddings of tokens[from..from + n] into `embd` and their engram rows into `ple`, N floats a token each.
     pub fn fill(&self, pool: &ThreadPool, tokens: &[i32], from: usize, n: usize, embd: &mut [f32], ple: &mut [f32]) {
-        let tb = self.table_ty.row_bytes(ROW);
+        let tb = self.table_ty.row_bytes(geo().ple_row);
         let one = |(i, (e, p)): (usize, (&mut [f32], &mut [f32]))| {
             let at = from + i;
             let t = tokens[at];
             self.embed(t, e);
             let back = |k: usize| at.checked_sub(k).map(|j| tokens[j]);
             let rows = self.rows(t, back(1), back(2));
-            for (r, o) in rows.iter().zip(p.chunks_exact_mut(ROW)) {
+            for (r, o) in rows.iter().zip(p.chunks_exact_mut(geo().ple_row)) {
                 dequant_row(self.table_ty, &self.table()[*r as usize * tb..][..tb], o);
             }
         };
-        let (e, p) = (&mut embd[..n * N], &mut ple[..n * N]);
+        let (e, p) = (&mut embd[..n * geo().n], &mut ple[..n * geo().n]);
         if n < 4 || pool.current_num_threads() == 1 {
-            e.chunks_exact_mut(N).zip(p.chunks_exact_mut(N)).enumerate().for_each(one);
+            e.chunks_exact_mut(geo().n).zip(p.chunks_exact_mut(geo().n)).enumerate().for_each(one);
         } else {
-            pool.install(|| e.par_chunks_exact_mut(N).zip(p.par_chunks_exact_mut(N)).enumerate().for_each(one));
+            pool.install(|| e.par_chunks_exact_mut(geo().n).zip(p.par_chunks_exact_mut(geo().n)).enumerate().for_each(one));
         }
     }
 }

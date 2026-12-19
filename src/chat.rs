@@ -7,6 +7,9 @@ use serde_json::{Map, Value, json};
 
 pub struct Template {
     env: Environment<'static>,
+    /// The efforts the template knows: whether `medium` is one, and whether `off` is, rather than enable_thinking=false.
+    medium: bool,
+    off: bool,
 }
 
 /// JSON the way Python's json.dumps writes it (", " and ": "), which is what the model was trained on.
@@ -52,7 +55,7 @@ impl Template {
             Ok(JValue::from_safe_string(s))
         });
         env.add_template_owned("chat", tags.replace_all(source, "").into_owned()).context("the model's chat template does not compile")?;
-        Ok(Self { env })
+        Ok(Self { env, medium: source.contains("'medium'"), off: source.contains("'off'") })
     }
 
     /// The prompt for `messages`. Their text cannot produce control tokens (`Tokenizer::defuse`).
@@ -68,11 +71,16 @@ impl Template {
             let e = match e {
                 "none" | "off" | "minimal" => "off",
                 "low" => "low",
+                "medium" if self.medium => "medium",
                 "medium" | "high" => "high",
                 "xhigh" | "max" => "xhigh",
                 _ => return Err(anyhow!("reasoning_effort {e:?} is unknown: none, minimal, low, medium, high or xhigh")),
             };
-            ctx.insert("reasoning_effort".into(), json!(e));
+            if e == "off" && !self.off {
+                ctx.insert("enable_thinking".into(), json!(false));
+            } else {
+                ctx.insert("reasoning_effort".into(), json!(e));
+            }
         }
         self.env.get_template("chat")?.render(JValue::from_serialize(&ctx)).map_err(|e| anyhow!("{}", e.detail().map_or(e.to_string(), str::to_string)))
     }

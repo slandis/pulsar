@@ -3,14 +3,35 @@
 // The block is one token block of 8, so its activations are [C][8].
 #pragma once
 
-constexpr int DQ = 16, DH = 128, DFF = 6144, DROW = 512;   // query heads, values a head, the MLP, rows of k | v
+// query heads, key heads, values a head, the MLP; whether a row sees the block's later rows; the rotary base
+#ifdef FLASH
+constexpr int DQ = 32, DKV = 8, DH = 128, DFF = 7680;
+constexpr bool DALL = true;
+constexpr float DROPE = 1e4f;
+#else
+constexpr int DQ = 16, DKV = 2, DH = 128, DFF = 6144;
+constexpr bool DALL = false;
+constexpr float DROPE = 1e7f;
+#endif
+constexpr int DG = DQ / DKV, DROW = 2 * DKV * DH;          // query heads of a key head, rows of k | v
 constexpr int RING = 8192, DWIN = 2048;                    // positions the K/V rings hold, and that a row attends to
 
-// x [token blocks][n * N][TB]: the n taps of a card side by side. Puts in the k-th. Blocks (32, token blocks) of 64
+// x [token blocks][n * N][TB]: the n taps of a card side by side. Puts in the k-th. Blocks (N / 64, token blocks) of 64
 KERNEL __launch_bounds__(64) df_tap(const float* __restrict__ mixed, float* __restrict__ x, int TB, int n, int k) {
     const float* p = mixed + (size_t) blockIdx.y * N * TB + blockIdx.x * 64 * TB + threadIdx.x;
     float* o = x + ((size_t) blockIdx.y * n + k) * N * TB + blockIdx.x * 64 * TB + threadIdx.x;
     for (int i = 0; i < TB; ++i) o[i * 64] = p[i * 64];
+}
+// the same with the mean of the residual's streams, res [tb][D][TB]
+KERNEL __launch_bounds__(64) df_tap_mean(const float* __restrict__ res, float* __restrict__ x, int TB, int n, int k) {
+    const float* p = res + (size_t) blockIdx.y * D * TB + blockIdx.x * 64 * TB + threadIdx.x;
+    float* o = x + ((size_t) blockIdx.y * n + k) * N * TB + blockIdx.x * 64 * TB + threadIdx.x;
+    for (int i = 0; i < TB; ++i) {
+        float s = p[i * 64];
+#pragma unroll
+        for (int h = 1; h < HC; ++h) s += p[(size_t) h * N * TB + i * 64];
+        o[i * 64] = s * (1.f / HC);
+    }
 }
 // a += b, n values. Blocks (n / 1024) of 256
 KERNEL __launch_bounds__(256) df_add(float* __restrict__ a, const float* __restrict__ b) {
@@ -18,11 +39,11 @@ KERNEL __launch_bounds__(256) df_add(float* __restrict__ a, const float* __restr
 #pragma unroll
     for (int k = 0; k < 4; ++k) a[i + k * 256] += b[i + k * 256];
 }
-// y = x / rms(x) * w, a token's N values together. Blocks (token blocks) of 512
+// y = x / rms(x) * w, a token's N values together, 256 a wave. Blocks (token blocks) of N / 4
 template <int TB> INL void df_rms_body(const float* x, const float* w, float* y) {
-    const int wv = wave(), l = lane(), t = l % TB, c0 = wv * (N / 8) + l / TB;
+    const int wv = wave(), l = lane(), t = l % TB, c0 = wv * 256 + l / TB;
     const size_t at = ((size_t) blockIdx.x * N + c0) * TB + t;
-    __shared__ float part[8][64];
+    __shared__ float part[N / 256][64];
     float v[4 * TB], sq = 0.f;
 #pragma unroll
     for (int k = 0; k < 4 * TB; ++k) v[k] = x[at + k * 64];
@@ -32,7 +53,7 @@ template <int TB> INL void df_rms_body(const float* x, const float* w, float* y)
     __syncthreads();
     float s = 0.f;
     if (wv == 0 && l < TB)
-        for (int k = l; k < 512; k += TB) s += part[k >> 6][k & 63];
+        for (int k = l; k < N / 4; k += TB) s += part[k >> 6][k & 63];
     __syncthreads();
     if (wv == 0 && l < TB) part[0][l] = s;
     __syncthreads();
@@ -40,28 +61,28 @@ template <int TB> INL void df_rms_body(const float* x, const float* w, float* y)
 #pragma unroll
     for (int k = 0; k < 4 * TB; ++k) y[at + k * 64] = v[k] * r * w[c0 + k * (64 / TB)];
 }
-#define F(TB) KERNEL __launch_bounds__(512) df_rms_##TB(const float* x, const float* w, float* y) { df_rms_body<TB>(x, w, y); }
+#define F(TB) KERNEL __launch_bounds__(N / 4) df_rms_##TB(const float* x, const float* w, float* y) { df_rms_body<TB>(x, w, y); }
 TBS(F)
 #undef F
 
-// the block's input: the next token's embedding, then the mask's. Blocks (64) of 64
+// the block's input: the next token's embedding, then the mask's. Blocks (N / 32) of 64
 KERNEL __launch_bounds__(64) df_in(const float* emb, const float* mask, float* x) {
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const int i = (blockIdx.x + 64 * k) * 64 + threadIdx.x;
+        const int i = (blockIdx.x + N / 32 * k) * 64 + threadIdx.x;
         x[i] = i & 7 ? mask[i >> 3] : emb[i >> 3];
     }
 }
 // out[t] = add[t] + w0 y[t] + w1 y[t - 1]; the weights of 16 neighbouring channels share a part that comes from the row
-// (dyn: [2 sides][2 taps][128][8]), base: [2 sides][2 taps][N]. side 0: before the sublayer, 1: after it. add may be null
-// and may be out. Blocks (64) of 64
+// (dyn: [2 sides][2 taps][N / 16][8]), base: [2 sides][2 taps][N]. side 0: before the sublayer, 1: after it. add may be null
+// and may be out. Blocks (N / 32) of 64
 KERNEL __launch_bounds__(64) df_conv(const float* y, const float* dyn, const float* base, int side, const float* add, float* out) {
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const int i = (blockIdx.x + 64 * k) * 64 + threadIdx.x, c = i >> 3, t = i & 7;
+        const int i = (blockIdx.x + N / 32 * k) * 64 + threadIdx.x, c = i >> 3, t = i & 7;
         const float v = y[i], before = mdpp<0x111>(v);   // the lane before holds the token before
-        const float* d = dyn + (side * 256 + (c >> 4)) * 8 + t;
-        const float w0 = d[0] + base[side * 2 * N + c], w1 = d[128 * 8] + base[(side * 2 + 1) * N + c];
+        const float* d = dyn + (side * (N / 8) + (c >> 4)) * 8 + t;
+        const float w0 = d[0] + base[side * 2 * N + c], w1 = d[N / 16 * 8] + base[(side * 2 + 1) * N + c];
         const float o = w0 * v + (t ? w1 * before : 0.f);
         out[i] = add ? add[i] + o : o;
     }
@@ -70,11 +91,11 @@ KERNEL __launch_bounds__(64) df_conv(const float* y, const float* dyn, const flo
 template <class G> INL float df_roped(int i, int pos, G&& get) {
     const int p = i & 63;
     float sn, cs;
-    sincosf((float) pos * powf(1e7f, -(float) p / 64.f), &sn, &cs);
+    sincosf((float) pos * powf(DROPE, -(float) p / 64.f), &sn, &cs);
     const float a = get(p), b = get(p + 64);
     return i < 64 ? a * cs - b * sn : a * sn + b * cs;
 }
-// Q [t][16][128] = the normed, roped query heads of y [2560][8]. Blocks (16, 8) of 64, 2 values a lane
+// Q [t][DQ][128] = the normed, roped query heads of y [DQ * 128 + DROW][8]. Blocks (DQ, 8) of 64, 2 values a lane
 KERNEL __launch_bounds__(64) df_q(const float* y, const float* qn, float* Q, int pos0) {
     const int h = blockIdx.x, t = blockIdx.y, l = threadIdx.x;
     auto at = [&](int i) { return y[(h * DH + i) * 8 + t]; };
@@ -83,14 +104,14 @@ KERNEL __launch_bounds__(64) df_q(const float* y, const float* qn, float* Q, int
     for (int k = 0; k < 2; ++k)
         Q[(t * DQ + h) * DH + 2 * l + k] = df_roped(2 * l + k, pos0 + t, [&](int e) { return at(e) * r * qn[e]; });
 }
-// Keys (normed, roped) and values of T tokens into the rings [layer][RING][2][128]. y: [tb][C][TB], a layer's 512 rows (k 2 x
-// 128, v 2 x 128) from row0 on, the layers one after another; kn [layer][128]. Blocks (4 * layers, T) of 64
+// Keys (normed, roped) and values of T tokens into the rings [layer][RING][DKV][128]. y: [tb][C][TB], a layer's DROW rows (k DKV x
+// 128, v DKV x 128) from row0 on, the layers one after another; kn [layer][128]. Blocks (2 * DKV * layers, T) of 64
 template <int TB> INL void df_kv_body(const float* y, int C, int row0, const float* kn, _Float16* K, _Float16* V, int pos0) {
-    const int lay = blockIdx.x >> 2, h = blockIdx.x & 3, t = blockIdx.y, pos = pos0 + t, l = threadIdx.x;
+    const int lay = blockIdx.x / (2 * DKV), h = blockIdx.x % (2 * DKV), t = blockIdx.y, pos = pos0 + t, l = threadIdx.x;
     auto at = [&](int i) { return y[ix<TB>(t, row0 + lay * DROW + h * DH + i, C)]; };
-    const size_t o = (((size_t) lay * RING + (pos & (RING - 1))) * 2 + (h & 1)) * DH + 2 * l;
+    const size_t o = (((size_t) lay * RING + (pos & (RING - 1))) * DKV + h % DKV) * DH + 2 * l;
     const float a = at(2 * l), b = at(2 * l + 1);
-    if (h >= 2) {
+    if (h >= DKV) {
         V[o] = (_Float16) a, V[o + 1] = (_Float16) b;
         return;
     }
@@ -107,21 +128,21 @@ template <int TB> INL void df_kv_body(const float* y, int C, int row0, const flo
 TBS(F)
 #undef F
 
-// As `attn`, for a row of the block: the window's positions from `lo` on, then the block's rows up to itself, which are in the
-// rings at P and after. K, V: one layer's. Blocks (2 * parts, 8) of 64
+// As `attn`, for a row of the block: the window's positions from `lo` on, then the block's rows up to itself, or all of
+// them (DALL), which are in the rings at P and after. K, V: one layer's. Blocks (DKV * parts, 8) of 64
 KERNEL __launch_bounds__(64) df_attn(const float* Q, const _Float16* Kc, const _Float16* Vc, int P, int lo, int parts, float* A, float* ML) {
     const int kv = blockIdx.x / parts, pt = blockIdx.x % parts, t = blockIdx.y, l = threadIdx.x;
-    const int first = max(P - (DWIN - 1) + t, lo), n = P + t + 1 - first;
-    cfloat* q = K(Q) + ((size_t) t * DQ + kv * 8) * DH;
-    float m[8], ls[8], acc[8][2];
+    const int first = max(P - (DWIN - 1) + t, lo), n = P + (DALL ? 8 : t + 1) - first;
+    cfloat* q = K(Q) + ((size_t) t * DQ + kv * DG) * DH;
+    float m[DG], ls[DG], acc[DG][2];
 #pragma unroll
-    for (int h = 0; h < 8; ++h) m[h] = -INFINITY, ls[h] = acc[h][0] = acc[h][1] = 0.f;
+    for (int h = 0; h < DG; ++h) m[h] = -INFINITY, ls[h] = acc[h][0] = acc[h][1] = 0.f;
 #pragma unroll 1
     for (int a0 = pt * 64; a0 < n; a0 += parts * 64) {
         const bool ok = a0 + l < n;
         const int p = (first + (ok ? a0 + l : n - 1)) & (RING - 1);
-        const _Float16* kr = Kc + ((size_t) p * 2 + kv) * DH;
-        float s[8] = {};
+        const _Float16* kr = Kc + ((size_t) p * DKV + kv) * DH;
+        float s[DG] = {};
 #pragma unroll 4
         for (int c = 0; c < DH; c += 8) {
             const uint4 u = *(const uint4*) (kr + c);
@@ -130,11 +151,11 @@ KERNEL __launch_bounds__(64) df_attn(const float* Q, const _Float16* Kc, const _
             for (int e = 0; e < 8; ++e) {
                 const float kx = half_lo(uu[e >> 1] >> (16 * (e & 1)));
 #pragma unroll
-                for (int h = 0; h < 8; ++h) s[h] = fmaf(q[h * DH + c + e], kx, s[h]);
+                for (int h = 0; h < DG; ++h) s[h] = fmaf(q[h * DH + c + e], kx, s[h]);
             }
         }
 #pragma unroll
-        for (int h = 0; h < 8; ++h) {
+        for (int h = 0; h < DG; ++h) {
             s[h] = ok ? s[h] * 0.08838834764831845f : -INFINITY;
             const float mn = fmaxf(m[h], wmax(s[h])), f = __expf(m[h] - mn);
             m[h] = mn;
@@ -144,43 +165,43 @@ KERNEL __launch_bounds__(64) df_attn(const float* Q, const _Float16* Kc, const _
         }
 #pragma unroll 8
         for (int j = 0; j < 64; ++j) {
-            const u32 u = *(const u32*) (Vc + ((size_t) rl(p, j) * 2 + kv) * DH + 2 * l);
+            const u32 u = *(const u32*) (Vc + ((size_t) rl(p, j) * DKV + kv) * DH + 2 * l);
             const float v0 = half_lo(u), v1 = half_lo(u >> 16);
 #pragma unroll
-            for (int h = 0; h < 8; ++h) {
+            for (int h = 0; h < DG; ++h) {
                 const float al = rl(s[h], j);
                 acc[h][0] = fmaf(al, v0, acc[h][0]), acc[h][1] = fmaf(al, v1, acc[h][1]);
             }
         }
     }
-    const size_t o = ((size_t) t * 2 + kv) * parts + pt;
+    const size_t o = ((size_t) t * DKV + kv) * parts + pt;
 #pragma unroll
-    for (int h = 0; h < 8; ++h) {
-        float* ap = A + (o * 8 + h) * DH + 2 * l;
+    for (int h = 0; h < DG; ++h) {
+        float* ap = A + (o * DG + h) * DH + 2 * l;
         ap[0] = acc[h][0], ap[1] = acc[h][1];
-        if (l == 0) ML[(o * 8 + h) * 2] = m[h], ML[(o * 8 + h) * 2 + 1] = ls[h];
+        if (l == 0) ML[(o * DG + h) * 2] = m[h], ML[(o * DG + h) * 2 + 1] = ls[h];
     }
 }
-// the parts together: out [2048][8]. Blocks (16, 8) of 64
+// the parts together: out [DQ * 128][8]. Blocks (DQ, 8) of 64
 KERNEL __launch_bounds__(64) df_fin(const float* A, const float* ML, float* out, int parts) {
     const int h = blockIdx.x, t = blockIdx.y, l = threadIdx.x;
-    const size_t o = ((size_t) t * 2 + (h >> 3)) * parts;
+    const size_t o = ((size_t) t * DKV + h / DG) * parts;
     cfloat* ml = K(ML);
     float M = -INFINITY, tot = 0.f, v[2] = {};
-    for (int p = 0; p < parts; ++p) M = fmaxf(M, ml[((o + p) * 8 + (h & 7)) * 2]);
+    for (int p = 0; p < parts; ++p) M = fmaxf(M, ml[((o + p) * DG + h % DG) * 2]);
     for (int p = 0; p < parts; ++p) {
-        const size_t e = (o + p) * 8 + (h & 7);
+        const size_t e = (o + p) * DG + h % DG;
         const float f = __expf(ml[e * 2] - M);
         tot += ml[e * 2 + 1] * f;
         v[0] += A[e * DH + 2 * l] * f, v[1] += A[e * DH + 2 * l + 1] * f;
     }
     out[(h * DH + 2 * l) * 8 + t] = v[0] / tot, out[(h * DH + 2 * l + 1) * 8 + t] = v[1] / tot;
 }
-// h = silu(gate) * up; gu: [2 * 6144][8]. Blocks (192) of 64
+// h = silu(gate) * up; gu: [2 * DFF][8]. Blocks (DFF / 32) of 64
 KERNEL __launch_bounds__(64) df_swiglu(const float* __restrict__ gu, float* __restrict__ h) {
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const int i = (blockIdx.x + 192 * k) * 64 + threadIdx.x;
+        const int i = (blockIdx.x + DFF / 32 * k) * 64 + threadIdx.x;
         h[i] = silu(gu[i]) * gu[DFF * 8 + i];
     }
 }

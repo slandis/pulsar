@@ -19,24 +19,36 @@ pub enum Value {
 pub enum Ty {
     F32 = 0,
     F16 = 1,
+    Q5_0 = 6,
+    Q5_1 = 7,
     Q8_0 = 8,
     Q4K = 12,
     Q5K = 13,
     Q6K = 14,
+    IQ3XXS = 18,
     IQ4NL = 20,
+    IQ2S = 22,
+    IQ4XS = 23,
     BF16 = 30,
+    Q2_0 = 42,
 }
 impl Ty {
     fn from_gguf(t: u32) -> Option<Self> {
         Some(match t {
             0 => Ty::F32,
             1 => Ty::F16,
+            6 => Ty::Q5_0,
+            7 => Ty::Q5_1,
             8 => Ty::Q8_0,
             12 => Ty::Q4K,
             13 => Ty::Q5K,
             14 => Ty::Q6K,
+            18 => Ty::IQ3XXS,
             20 => Ty::IQ4NL,
+            22 => Ty::IQ2S,
+            23 => Ty::IQ4XS,
             30 => Ty::BF16,
+            42 => Ty::Q2_0,
             _ => return None,
         })
     }
@@ -50,6 +62,12 @@ impl Ty {
             Ty::Q5K => (256, 176),
             Ty::Q6K => (256, 210),
             Ty::IQ4NL => (32, 18),
+            Ty::Q5_0 => (32, 22),
+            Ty::Q5_1 => (32, 24),
+            Ty::Q2_0 => (64, 18),
+            Ty::IQ3XXS => (256, 98),
+            Ty::IQ2S => (256, 82),
+            Ty::IQ4XS => (256, 136),
         }
     }
     pub fn row_bytes(self, n: usize) -> usize {
@@ -164,7 +182,16 @@ impl Gguf {
         c.sort();
         match c.len() {
             1 => Ok(c.remove(0)),
-            0 => bail!("no model GGUF in {}", dir.display()),
+            0 => {
+                // downloads often keep each quantization in a folder of its own
+                let sub: Vec<PathBuf> = std::fs::read_dir(dir)?.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.is_dir()).collect();
+                let found: Vec<PathBuf> = sub.iter().filter_map(|d| Self::find_in(d).ok()).collect();
+                match &found[..] {
+                    [one] => Ok(one.clone()),
+                    [] => bail!("no model GGUF in {}", dir.display()),
+                    _ => bail!("{} holds several models; name one: {found:?}", dir.display()),
+                }
+            }
             _ => bail!("{} holds several models; name one: {c:?}", dir.display()),
         }
     }
@@ -198,6 +225,12 @@ impl Gguf {
         }
         self.shards.push((path.to_path_buf(), m));
         Ok(())
+    }
+    pub fn bool(&self, k: &str) -> Option<bool> {
+        match self.kv.get(k) {
+            Some(Value::Bool(b)) => Some(*b),
+            _ => None,
+        }
     }
     pub fn int(&self, k: &str) -> Result<i64> {
         match self.kv.get(k) {
@@ -236,6 +269,9 @@ impl Gguf {
     }
     pub fn names(&self) -> impl Iterator<Item = &String> {
         self.tensors.keys()
+    }
+    pub fn has(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
     }
     pub fn tensor(&self, name: &str) -> Result<Tensor<'_>> {
         let i = self.tensors.get(name).with_context(|| format!("the GGUF has no tensor {name}"))?;
