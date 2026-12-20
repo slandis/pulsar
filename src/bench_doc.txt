@@ -1,4 +1,4 @@
-# vega-moe
+# pulsar
 
 An inference engine and OpenAI-compatible server in Rust and HIP for AMD gfx900 cards (Radeon Instinct MI25, Radeon Pro
 WX 9100). It runs Qwen4-35B-A3B, splits it over the installed cards, and keeps the 10.7 GiB engram table in system RAM.
@@ -8,17 +8,17 @@ WX 9100). It runs Qwen4-35B-A3B, splits it over the installed cards, and keeps t
 Needs Rust, `hipcc` and the HIP runtime. rocBLAS is not used.
 
     cargo build --release
-    vega-moe serve    -m MODEL_DIR --gpus all            # http://127.0.0.1:8080/v1
-    vega-moe run      -m MODEL_DIR --gpus all "Hello"
-    vega-moe bench    -m MODEL_DIR --gpus all
-    vega-moe drafts   -m MODEL_DIR --gpus all            # writing speed on real prompts, with and without drafts
-    vega-moe verify   -m MODEL_DIR                       # matrix kernels against a scalar reference, and their speed
-    vega-moe compare  -m MODEL_DIR --gpus all REF.json   # greedy token ids against another engine's
-    vega-moe tokenize -m MODEL_DIR < texts.json
+    pulsar serve    -m MODEL_DIR --gpus all            # http://127.0.0.1:8080/v1
+    pulsar run      -m MODEL_DIR --gpus all "Hello"
+    pulsar bench    -m MODEL_DIR --gpus all
+    pulsar drafts   -m MODEL_DIR --gpus all            # writing speed on real prompts, with and without drafts
+    pulsar verify   -m MODEL_DIR                       # matrix kernels against a scalar reference, and their speed
+    pulsar compare  -m MODEL_DIR --gpus all REF.json   # greedy token ids against another engine's
+    pulsar tokenize -m MODEL_DIR < texts.json
 
 `--gpus all` ignores `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES`; without `--gpus` they apply. Other options:
 `--ctx`, `--chunk`, `--snapshots`, `--drafts 0` (no drafting), `--engram-mmap` (leave the table in its file, in the page cache); for `serve` also
-`--host`, `--port`, `--api-key`. `VEGA_PROFILE=1` with `bench` prints the time of every kernel.
+`--host`, `--port`, `--api-key`. `PULSAR_PROFILE=1` with `bench` prints the time of every kernel.
 
 The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/completions`, `/v1/models` and `/health`.
 
@@ -39,7 +39,7 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
 
 ## Measured
 
-3x WX 9100 at 150 W, Qwen4-35B-A3B-UD-Q4_K_XL. Writing, tokens/s, 256 tokens a prompt (`vega-moe drafts`):
+3x WX 9100 at 150 W, Qwen4-35B-A3B-UD-Q4_K_XL. Writing, tokens/s, 256 tokens a prompt (`pulsar drafts`):
 
 | prompt | no drafts | drafts | drafts, temperature 1 |
 |---|---|---|---|
@@ -51,7 +51,7 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
 | Chinese prose | 66 | 69 | 65 |
 | all | 65.5 | 83.4 | 81.0 |
 
-Two cards: 64.8 without drafts, 84.4 with (temperature 0). Reading, tokens/s (`vega-moe bench`; its writing column never
+Two cards: 64.8 without drafts, 84.4 with (temperature 0). Reading, tokens/s (`pulsar bench`; its writing column never
 drafts): 4096 tokens 1389, 32768 tokens 1567; on 2 cards, before drafting was added, 1028 and 1097. Short prompts vary
 between runs: 800 to 980 at 1024 tokens.
 

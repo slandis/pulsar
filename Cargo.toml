@@ -1,5 +1,5 @@
 [package]
-name = "vega-moe"
+name = "pulsar"
 version = "0.1.0"
 edition = "2024"
 description = "MoE inference engine and OpenAI-compatible server for AMD gfx900 (Vega 10) GPUs"

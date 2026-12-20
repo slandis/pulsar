@@ -50,7 +50,7 @@ pub struct App {
     ids: AtomicU64,
 }
 
-/// Reads the prompt and writes the answer; used by the server and by `vega-moe run`.
+/// Reads the prompt and writes the answer; used by the server and by `pulsar run`.
 pub struct Stats {
     pub finish: &'static str,
     pub cached: usize,
@@ -639,7 +639,7 @@ async fn complete(State(app): State<Arc<App>>, Json(b): Json<Body>) -> Result<Re
 }
 
 async fn models(State(app): State<Arc<App>>) -> Json<Value> {
-    Json(json!({"object": "list", "data": [{"id": app.name, "object": "model", "owned_by": "vega-moe", "context_length": app.max_ctx}]}))
+    Json(json!({"object": "list", "data": [{"id": app.name, "object": "model", "owned_by": "pulsar", "context_length": app.max_ctx}]}))
 }
 async fn health(State(app): State<Arc<App>>) -> Json<Value> {
     Json(json!({"status": "ok", "model": app.name, "requests": app.waiting.load(Ordering::Relaxed)}))

@@ -1,14 +1,14 @@
 //! Compiles the HIP kernels for gfx900 and links the HIP runtime.
-//! HIPCC (default: hipcc) and VEGA_ARCH (default: gfx900) can be set in the environment.
+//! HIPCC (default: hipcc) and PULSAR_ARCH (default: gfx900) can be set in the environment.
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=kernels");
     println!("cargo:rerun-if-env-changed=HIPCC");
-    println!("cargo:rerun-if-env-changed=VEGA_ARCH");
+    println!("cargo:rerun-if-env-changed=PULSAR_ARCH");
     let dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let hipcc = env::var("HIPCC").unwrap_or_else(|_| "hipcc".into());
-    let arch = env::var("VEGA_ARCH").unwrap_or_else(|_| "gfx900".into());
+    let arch = env::var("PULSAR_ARCH").unwrap_or_else(|_| "gfx900".into());
     // once for each model's sizes (kernels/common.h), side by side
     let jobs = [("engine.co", None), ("engine_flash.co", Some("-DFLASH"))].map(|(out, define)| {
         Command::new(&hipcc)

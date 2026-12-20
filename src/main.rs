@@ -98,7 +98,7 @@ enum Cmd {
         host: String,
         #[arg(short, long, default_value_t = 8080)]
         port: u16,
-        /// Ask clients for this key (also read from VEGA_API_KEY)
+        /// Ask clients for this key (also read from PULSAR_API_KEY)
         #[arg(long)]
         api_key: Option<String>,
     },
@@ -209,10 +209,10 @@ fn open_gpus(m: &ModelArgs) -> Result<Vec<hip::Gpu>> {
     let have = installed();
     if let Some(want) = &m.gpus {
         // HIP reads these when it starts, so the choice is made in the environment of a fresh process
-        if std::env::var("VEGA_GPUS").as_ref() != Ok(want) {
+        if std::env::var("PULSAR_GPUS").as_ref() != Ok(want) {
             use std::os::unix::process::CommandExt;
             let mut c = std::process::Command::new(std::env::current_exe()?);
-            c.args(std::env::args_os().skip(1)).env("VEGA_GPUS", want);
+            c.args(std::env::args_os().skip(1)).env("PULSAR_GPUS", want);
             VISIBLE.iter().for_each(|v| {
                 c.env_remove(v);
             });
@@ -288,7 +288,7 @@ fn main() -> Result<()> {
                 eprintln!("prompts are read {shared_chunk} tokens at a time while other requests are writing");
             }
             let (tok, template) = (tokenizer::Tokenizer::new(&g)?, chat::Template::new(g.str("tokenizer.chat_template")?)?);
-            let key = api_key.or_else(|| std::env::var("VEGA_API_KEY").ok());
+            let key = api_key.or_else(|| std::env::var("PULSAR_API_KEY").ok());
             let name = g.str("general.name").unwrap_or("model").to_string();
             let defaults = defaults(&g);
             drop(g); // unmaps the weights' files

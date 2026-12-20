@@ -1,4 +1,4 @@
-# vega-moe
+# pulsar
 
 An inference engine and OpenAI-compatible server in Rust and HIP for AMD gfx900 cards (Radeon Instinct MI25, Radeon Pro
 WX 9100). It runs Qwen4-35B-A3B and Qwen3.8-Flash-Next, splits them over the installed cards, and keeps the engram table
@@ -9,20 +9,20 @@ WX 9100). It runs Qwen4-35B-A3B and Qwen3.8-Flash-Next, splits them over the ins
 Needs Rust, `hipcc` and the HIP runtime. rocBLAS is not used.
 
     cargo build --release
-    vega-moe serve    -m MODEL_DIR --gpus all            # http://127.0.0.1:8080/v1
-    vega-moe run      -m MODEL_DIR --gpus all "Hello"
-    vega-moe bench    -m MODEL_DIR --gpus all
-    vega-moe drafts   -m MODEL_DIR --gpus all            # writing speed on real prompts, with and without drafts
-    vega-moe verify   -m MODEL_DIR                       # matrix kernels against a scalar reference, and their speed
-    vega-moe compare  -m MODEL_DIR --gpus all REF.json   # greedy token ids against another engine's
-    vega-moe draft-log -m MODEL_DIR --dflash FILE        # every drafter's guesses at every position, to choose rules from
-    vega-moe tokenize -m MODEL_DIR < texts.json
+    pulsar serve    -m MODEL_DIR --gpus all            # http://127.0.0.1:8080/v1
+    pulsar run      -m MODEL_DIR --gpus all "Hello"
+    pulsar bench    -m MODEL_DIR --gpus all
+    pulsar drafts   -m MODEL_DIR --gpus all            # writing speed on real prompts, with and without drafts
+    pulsar verify   -m MODEL_DIR                       # matrix kernels against a scalar reference, and their speed
+    pulsar compare  -m MODEL_DIR --gpus all REF.json   # greedy token ids against another engine's
+    pulsar draft-log -m MODEL_DIR --dflash FILE        # every drafter's guesses at every position, to choose rules from
+    pulsar tokenize -m MODEL_DIR < texts.json
 
 Qwen3.8-Flash-Next has its draft layer in a file of its own: add `--mtp mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf`.
 
 `--gpus all` ignores `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES`; without `--gpus` they apply. Other options:
 `--ctx`, `--chunk`, `--snapshots`, `--drafts 0` (no drafting), `--lookup 0` (no copying), `--engram-mmap` (leave the table in its file, in the page cache), `--threads N` (CPU threads that prepare the input, 8 by default; loading uses every core), `--low-cpu` (sleep while waiting for the cards); for `serve` also
-`--host`, `--port`, `--api-key`, `--parallel N` (requests worked on at once, 1 by default), `--shared-chunk`. `VEGA_PROFILE=1` with `bench` prints the time of every kernel.
+`--host`, `--port`, `--api-key`, `--parallel N` (requests worked on at once, 1 by default), `--shared-chunk`. `PULSAR_PROFILE=1` with `bench` prints the time of every kernel.
 
 The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/completions`, `/v1/models` and `/health`.
 
@@ -90,7 +90,7 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
 
 ## Measured
 
-3x WX 9100 at 150 W, Qwen4-35B-A3B-UD-Q4_K_XL. Writing, tokens/s, up to 256 tokens a prompt (`vega-moe drafts`):
+3x WX 9100 at 150 W, Qwen4-35B-A3B-UD-Q4_K_XL. Writing, tokens/s, up to 256 tokens a prompt (`pulsar drafts`):
 
 | prompt | no drafts | draft layer | with copying | with copying, temperature 1 | with copying and DFlash 2 | the same, experts split |
 |---|---|---|---|---|---|---|
@@ -123,7 +123,7 @@ with the experts split as well.
 A single token takes about 16.4 ms, a window of 4 about 25.6 ms, one of 8 about 34.4 ms; with the experts split 21.6 and
 30.2 ms. Plain reads reach about 340 GB/s on this card, which bounds the large products.
 
-`vega-moe compare` also measures how far windows and single steps are apart, next to a yardstick: two single-step runs that
+`pulsar compare` also measures how far windows and single steps are apart, next to a yardstick: two single-step runs that
 differ only in how the prompt's beginning was read. Over 1052 tokens the best token differed 9 times with windows and 2
 times in the yardstick, always at near-ties (at most 0.08 logits). With the experts split: 3 times, at most 0.02.
 In some texts, such as tables of similar numbers, they part further: rounding decides a tie between two experts, and all that
@@ -176,7 +176,7 @@ Shared beginnings (`--parallel 4`, system prompts of about 10000 tokens, a diffe
 first text after 4.3 s, the next ones after 0.1 s instead of 4.3. Four at once have theirs after 4.8 s instead of 17 to 19,
 and all four answers of up to 60 tokens are done after 5.9 s instead of 19.7.
 
-Reading, tokens/s (`vega-moe bench`), three cards:
+Reading, tokens/s (`pulsar bench`), three cards:
 
 | prompt tokens | 256 | 512 | 1024 | 2048 | 4096 | 16384 | 32768 |
 |---|---|---|---|---|---|---|---|
@@ -188,13 +188,13 @@ Writing stays in 32 bits. The rounding is far smaller than that of the model's 4
 nearly tied experts is picked: with the beginning of a prompt read the two ways, the best token differed 47 times in 1052,
 at most 0.8 logits apart (2 times with 32-bit reading). It does not predict text measurably worse: after prompts of 1024
 tokens, 8832 tokens of documents and code cost 1.7721 nats each, against 1.7707 with 32-bit reading (difference 0.0014 +-
-0.0017; `vega-moe score FILE` measures this). `vega-moe verify` checks that no sum of the model can overflow.
+0.0017; `pulsar score FILE` measures this). `pulsar verify` checks that no sum of the model can overflow.
 Loading takes about 14 s with them split, 8 s without.
 
 ### Qwen3.8-Flash-Next
 
 UD-IQ4_XS, 3x WX 9100 at 170 W, draft layer Q4_K_M, context 65536: room for 308 to 328 of each layer's 512 experts. Writing,
-tokens/s, up to 256 tokens a prompt (`vega-moe drafts`):
+tokens/s, up to 256 tokens a prompt (`pulsar drafts`):
 
 | prompt | no drafts | draft layer and copying | with DFlash 2 (Q8_0) as well |
 |---|---|---|---|
@@ -231,7 +231,7 @@ Two cards have room for 200 to 210 of each layer's 512 experts, and the default 
 | three cards | 799 | 1090 | 1124 | 30 | 51 |
 | two cards | 541 | 618 | 616 | 24 | 38 |
 
-Reading is without the draft layer (`vega-moe bench`), which takes places from the experts: with it, two cards read a prompt of
+Reading is without the draft layer (`pulsar bench`), which takes places from the experts: with it, two cards read a prompt of
 8160 tokens of documents and code at 402, three at 923. Context 32768 costs two cards 1 to 2%.
 
 Several requests at once (`serve --parallel`), eight mixed prompts with answers of up to 256 tokens, tokens/s in all:

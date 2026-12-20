@@ -343,8 +343,8 @@ impl Drop for Gpu {
     }
 }
 
-/// With VEGA_PROFILE set every launch is waited for and its time kept by kernel name. Slows everything down.
-static PROFILE: LazyLock<Option<Mutex<Times>>> = LazyLock::new(|| std::env::var_os("VEGA_PROFILE").map(|_| Mutex::default()));
+/// With PULSAR_PROFILE set every launch is waited for and its time kept by kernel name. Slows everything down.
+static PROFILE: LazyLock<Option<Mutex<Times>>> = LazyLock::new(|| std::env::var_os("PULSAR_PROFILE").map(|_| Mutex::default()));
 type Times = HashMap<String, (f64, usize)>;
 
 /// Prints and clears the profile so far, less what launching and waiting cost by themselves (the "nothing" kernel); `per` divides the times (say, the number of tokens).
