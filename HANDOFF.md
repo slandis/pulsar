@@ -1,0 +1,63 @@
+# Handoff: pulsar
+
+State on 2026-12-20, `main` at `d2edded`. The README has the design, options and all speeds; this has what it does not.
+
+## What it is
+
+An LLM inference engine and OpenAI-compatible server in Rust and HIP for AMD gfx900 cards. It was called `vega-moe` until
+`d2edded`. It runs Qwen4-35B-A3B (all in VRAM) and Qwen3.8-Flash-Next (experts in system RAM, cached on the cards).
+All work is merged into `main`; nothing has ever been pushed and there is no remote. The other branches are merged.
+
+## Machine
+
+- EPYC 7402P (4 NUMA nodes), 247 GiB RAM, 3x WX 9100 16 GB, capped at 170 W. At 200 W one card's temperature became critical.
+- HIP index: 0 = c3:00.0, 1 = 44:00.0, 2 = 03:00.0. Cargo is in `~/.cargo/bin`, which is not on PATH.
+- Models: `~/models/unsloth/Qwen4-35B-A3B/UD-Q4_K_XL`, `~/models/unsloth/Qwen3.8-Flash-Next-UD-IQ4_XS`; drafters in
+  `~/models/unsloth/Qwen3.8-Flash-Next-MTP`, `~/models/incoai/Qwen3.8-Flash-Next-DFlash2`, `~/models/gufo-org/Qwen4-35B-A3B-DFlash2`.
+
+## Settings for Flash-Next
+
+Three cards: `--gpus all --mtp FILE`, for several users `--parallel 4`. Two cards: `--gpus 0,2 --mtp FILE`, at most `--parallel 2`.
+Leave `--dflash` out. One card is refused. `--shared-chunk` is 256 by default here, 128 for Qwen4.
+
+## Open
+
+- Card 1 (44:00.0) hung twice at engine startup on 2026-12-19, before any output; the driver reset it. Cause unknown, not seen
+  since. If it happens again: stop using the card, record the engine's state before restarting anything.
+- Not tested: Flash-Next on two cards with prompts above 16,000 tokens, contexts above 32768, or DFlash 2.
+
+## Learned the hard way
+
+- Never remove the waits between cards: that hung a card.
+- The kernel moving memory the cards can reach freezes them; the memory policy and `HSA_USERPTR_FOR_PAGED_MEM=0` prevent it.
+- An expert cache needs slots for a third of a layer's experts (see `cache_plan` in `kernels/cache.h`).
+- Copying more experts at once, or prompt steps above 512 (`--chunk`), did not make Flash-Next faster.
+- Windows of drafts and single steps may part at near ties between experts. `compare` tells that from bugs; do not loosen its
+  limits.
+- `cargo test --release` does not rebuild `target/release/pulsar`.
+- The API key variable is `PULSAR_API_KEY`; the old `VEGA_API_KEY` is ignored without a warning.
+
+## How we work
+
+- New work goes on a branch. Commit, merge and push only when the user says so. `session.dat` is not ours: never commit it.
+- No global git identity: take name and email from `git log -1`, and pass them with `git -c user.name=... -c user.email=...`.
+- `ref/` is read only. Runs on the cards go strictly one after another, with nothing else running while speed is measured.
+- Check for running engines first (`pgrep -x pulsar`), and never stop the user's server.
+- No `rm` with variable paths in scripts.
+
+## Tests kept in `handoff/`
+
+Scripts start their own server on port 18093 and write to `handoff/measure-out/`. Builds and unit tests come first:
+`cargo build --release`, `cargo test --release` (9 tests).
+
+- `handoff/tools/single.sh`: MTP against MTP with DFlash 2, one request at a time (10 min)
+- `handoff/tools/par2.sh`: parallel requests on two cards (15 to 20 min)
+- `handoff/tools/shared.sh`: `--shared-chunk` sizes (15 to 20 min)
+- `pulsar compare -m MODEL --gpus all --drafts 0 --lengths 18 handoff/ref/flash_cmp.json`: every path against the others, and
+  Flash-Next's answers against llama.cpp's. For Qwen4 add `--paths-only` and use `--lengths 66`; the answers in the file are
+  Flash-Next's.
+- `handoff/measure-out/long/ref60k.json`: llama.cpp's answer to a prompt of 59,990 tokens, which took it 30 minutes.
+  `compare` also reads it a token at a time, about half an hour.
+- `handoff/measure-out/par/plain.json`: Flash-Next's answers to the eight test prompts without drafts; all setups gave the same.
+  One prompt contains `src/sample.rs`, so a change to that file changes its answer.
+- `handoff/tools/fref.py`, `long_ref.py`: make new references with a running `llama-server`.
