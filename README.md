@@ -228,6 +228,20 @@ Two cards have room for 200 to 210 of each layer's 512 experts, and the default 
 Reading is without the draft layer (`vega-moe bench`), which takes places from the experts: with it, two cards read a prompt of
 8160 tokens of documents and code at 402, three at 923. Context 32768 costs two cards 1 to 2%.
 
+Several requests at once (`serve --parallel`), eight mixed prompts with answers of up to 256 tokens, tokens/s in all:
+
+| requests at once | 1 | 2 | 4 |
+|---|---|---|---|
+| three cards, `--parallel 4`, no drafts | 32 | 54 | 69 |
+| the same with the draft layer | 50 | 73 | 88 |
+| the same with DFlash 2 as well | 48 | 68 | 78 |
+| two cards, `--parallel 2`, no drafts | 27 | 40 | |
+| the same with the draft layer | 37 | 47 | |
+| two cards, `--parallel 4`, with the draft layer | 36 | 44 | 41 |
+
+So with `--parallel`, use the draft layer (`--mtp`) without `--dflash`, and with two cards at most `--parallel 2`. The answers
+were the same in all of these.
+
 ## Limits
 
 - Only the sizes of Qwen4-35B-A3B and Qwen3.8-Flash-Next; other models are refused at load. At least two 16 GB cards for
