@@ -211,8 +211,14 @@ tokens/s, up to 256 tokens a prompt (`vega-moe drafts`):
 | quotes from a document | 31 | 54 | 52 |
 | **repeating text, all** | 33 | 63 | 62 |
 
-DFlash 2 is no faster overall here, and the draft layer's Q8_0 file no better than Q4_K_M. Single runs. Reading takes about
-610, 750, 830 and 900 tokens/s for prompts of 512, 1024, 2048 and 5120 tokens of real text. With `--parallel 4` (18432 tokens of context each) one request
+DFlash 2 is no faster overall here, and the draft layer's Q8_0 file no better than Q4_K_M. Single runs.
+
+So leave `--dflash` out with this model, unless most of the output is JSON. On the server, eight other prompts one at a time, four
+runs each: 50.7 tokens/s with the draft layer alone, 49.1 with DFlash 2 as well (JSON 11% faster; a story, an explanation and SQL
+9 to 12% slower). Reading is slower too, 9.8 s instead of 8.8 for a prompt of 8160 tokens: the drafter's memory leaves the first
+card room for 302 of each layer's experts, not 328.
+
+Reading takes about 610, 750, 830 and 900 tokens/s for prompts of 512, 1024, 2048 and 5120 tokens of real text. With `--parallel 4` (18432 tokens of context each) one request
 alone writes 47 tokens/s, two together 77 and four 115. Loading takes about a minute.
 
 Greedy answers against llama.cpp on the CPU: the same to the last token after prompts of 1496 and 5550 tokens; three short
