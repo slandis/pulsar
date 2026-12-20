@@ -24,6 +24,10 @@ const MTP_FEED: usize = 6; // the same for the draft layer, whose card runs behi
 pub const WINDOW: usize = 8;
 /// The most the draft layer adds; longer windows are for text copied from the context.
 pub const CHAIN: usize = 3;
+/// The fewest slots a layer's experts can take turns in: a third of them (see `cache_plan`), and the few `open_slots` may leave empty.
+fn least_slots() -> usize {
+    (geo().experts + geo().topk).div_ceil(3)
+}
 /// Memory the experts' slots leave free on a card.
 const SPARE: usize = 300 << 20;
 /// Blocks that copy experts from system RAM.
@@ -452,8 +456,9 @@ impl Engine {
         Ok(e)
     }
     fn choose_ctx(cfg: &Config, cards: &[Loaded], opt: &Options) -> Result<usize> {
-        // `usual`: what leaves the experts that take turns a few more slots than they must have
-        let (mut most, mut usual) = (usize::MAX, usize::MAX);
+        // `usual`: what leaves the experts that take turns a few more slots than half
+        // `half`: what leaves room for half of them, as fewer make everything slower
+        let (mut most, mut half, mut usual) = (usize::MAX, usize::MAX, usize::MAX);
         // beside the context and the experts
         let fixed = |c: &Loaded, chunk: usize, snapshots: usize, parallel: usize| {
             // activations: ~210 KiB a chunk token; snapshots: ~2.2 MiB a layer; half as much again for the larger model
@@ -471,9 +476,10 @@ impl Engine {
             let each: usize = c.layers.iter().chain(c.mtp.iter().map(|m| &m.layer)).filter_map(|l| l.moe.home.as_ref()).map(|h| h.each()).sum();
             let beside = |slots: usize| free.saturating_sub(slots * each) / (opt.parallel * ctx_bytes(attn) + opt.chunk);
             // the index scores take a quarter float a position for every chunk token
-            most = most.min(beside(geo().experts / 2));
+            most = most.min(beside(least_slots()));
+            half = half.min(beside(geo().experts / 2));
             usual = usual.min(beside(geo().experts * 9 / 16));
-            let least = fixed(c, 16, 0, 1) + geo().experts / 2 * each + 2048 * (ctx_bytes(attn) + 16);
+            let least = fixed(c, 16, 0, 1) + least_slots() * each + 2048 * (ctx_bytes(attn) + 16);
             if least > room && small.is_none() {
                 small = Some((i, room, least, each > 0));
             }
@@ -484,7 +490,7 @@ impl Engine {
             match small {
                 Some((i, room, least, homed)) => bail!(
                     "the model does not fit on {} card(s): card {i} has {:.1} GiB free beside its weights and needs at least {:.1} GiB, for {}a short context and buffers. Use more cards (--gpus)",
-                    cards.len(), gib(room), gib(least), if homed { "half of its layers' experts, " } else { "" }
+                    cards.len(), gib(room), gib(least), if homed { "a third of its layers' experts, " } else { "" }
                 ),
                 None => bail!("no VRAM left for a context: use a smaller --parallel, --snapshots or --chunk"),
             }
@@ -494,6 +500,8 @@ impl Engine {
             Some(c) => Ok(c.max(1024).next_multiple_of(1024)),
             None => {
                 // a longer one would take the place of experts, but a short one is of little use
+                let half = (half / 1024 * 1024).min(most);
+                let most = if half >= 2048 { half } else { most };
                 Ok(if geo().flash { (usual / 1024 * 1024).clamp(most.min(16384), most.min(65536)) } else { most.min(131072) })
             }
         }
@@ -1186,7 +1194,7 @@ impl Card {
         }
         let (z, g) = (geo(), &self.gpu);
         let slots = (g.mem()?.0.saturating_sub(SPARE) / each).min(z.experts);
-        ensure!(slots >= z.experts / 2, "card {} has room for {slots} of a layer's {} experts and needs half of them: use a smaller --ctx, --parallel, --snapshots or --chunk", g.dev, z.experts);
+        ensure!(slots >= least_slots(), "card {} has room for {slots} of a layer's {} experts and needs a third of them: use a smaller --ctx, --parallel, --snapshots or --chunk", g.dev, z.experts);
         g.bind()?;
         let all: Vec<i32> = (0..slots as i32).collect();
         g.put(self.sc.sel.ptr, &all[..slots.min(self.sc.sel.bytes / 4)])?;

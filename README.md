@@ -31,12 +31,12 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
 - Each card holds a contiguous run of layers, chosen so that the fullest card holds as little as possible. While a prompt
   is read the cards overlap on successive chunks; a single token passes through them in turn.
 - Qwen3.8-Flash-Next: all 512 experts of every layer (56 GiB in the UD-IQ4_XS file) are kept in pinned system RAM, and every
-  layer has room for some of them on its card, about 60% with 3 cards. A kernel compares the router's picks with what is there,
+  layer has room for some of them on its card, about 60% with 3 cards and 40% with 2. A kernel compares the router's picks with what is there,
   gives the missing ones the places of those picked least of late, and another copies them from system RAM (`kernels/cache.h`).
   The CPU takes no part, so passes are still handed out ahead. While a prompt is read, a second stream does the copying and the
-  card meanwhile works on the experts it has, which are those of more than 9 in 10 picks. Only 8 blocks copy then: more of them
+  card meanwhile works on the experts it has, which with 3 cards are those of more than 9 in 10 picks. Only 8 blocks copy then: more of them
   hold the other work up until nothing is gained. A prompt step that picks more experts than there are places does its work in
-  rounds, for which the places must hold half of the experts. They get the memory that is left after
+  rounds, for which the places must hold a third of the experts. They get the memory that is left after
   everything else: a longer `--ctx`, `--parallel` and `--snapshots` take from them. The kernels are compiled once for each
   model's sizes, and the model chooses at load (`Geo` in `src/model.rs`). Its experts are not split between the cards.
 - The kernel moving or unmapping memory that the cards can reach makes the driver stop all their queues, for up to seconds. So
@@ -218,10 +218,20 @@ alone writes 47 tokens/s, two together 77 and four 115. Loading takes about a mi
 Greedy answers against llama.cpp on the CPU: the same to the last token after prompts of 1496 and 5550 tokens; three short
 prompts part at a choice where llama.cpp's own probabilities are close, or where it was not allowed to end its answer.
 
+Two cards have room for 200 to 210 of each layer's 512 experts, and the default context is 16384. In tokens/s:
+
+| | reading 1024 | 8192 | 16000 | writing, no drafts | with the draft layer |
+|---|---|---|---|---|---|
+| three cards | 799 | 1090 | 1124 | 30 | 51 |
+| two cards | 541 | 618 | 616 | 24 | 38 |
+
+Reading is without the draft layer (`vega-moe bench`), which takes places from the experts: with it, two cards read a prompt of
+8160 tokens of documents and code at 402, three at 923. Context 32768 costs two cards 1 to 2%.
+
 ## Limits
 
 - Only the sizes of Qwen4-35B-A3B and Qwen3.8-Flash-Next; other models are refused at load. At least two 16 GB cards for
-  the first. The second needs three, as half of its experts must fit on the cards, and about 90 GiB of free system RAM.
+  either; the second is much faster with three, and needs about 90 GiB of free system RAM.
 - One request at a time unless `--parallel` says otherwise; more wait in a queue.
 - Text only: the vision file (mmproj) is not used.
 

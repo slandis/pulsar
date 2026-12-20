@@ -10,7 +10,9 @@
 enum { FETCH = 0, MISSES = 3, HEAD = 4, ROUNDS = 3 };
 
 // place [ROUNDS + 1][picks]: the slot of every pick, or -1: first of those that had one, then of those copied in each round.
-// Without `split` the first has those of round 0 as well. Slots for half of all experts are enough. One block of EXPERTS
+// Without `split` the first has those of round 0 as well. Slots for a third of all
+// experts are enough: all are taken, so a pass lacks at most the EXPERTS - slots others, and the rounds have 2 * slots places: what
+// round 0 does not use round 1 does, and round 2 may use all. One block of EXPERTS
 KERNEL __launch_bounds__(EXPERTS) cache_plan(const int* sel, int* place, int* st, int slots, int picks, int round, int split) {
     static_assert(EXPERTS == 512);
     constexpr int W = EXPERTS / 64;
