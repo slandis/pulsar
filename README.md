@@ -151,7 +151,7 @@ CPU use with `--parallel 4`, in % of one core:
 | 4 writers | 199 to 201 | 130 to 141 | about 3% lower, close to the variation between runs |
 | reading 16000 tokens | 202 to 204 | 110 to 113 | the same |
 
-A long prompt slows the others down while it is read, so it is read in steps of at most `--shared-chunk` tokens (128) while
+A long prompt slows the others down while it is read, so it is read in steps of at most `--shared-chunk` tokens (128; 256 with Flash-Next, see there) while
 any of them is writing. With `--parallel 4`, three writers and a prompt of 16647 tokens, which takes 7.0 s alone; the writers'
 speed and pauses are those during the reading, 74 tokens/s each without it:
 
@@ -241,6 +241,23 @@ Several requests at once (`serve --parallel`), eight mixed prompts with answers 
 
 So with `--parallel`, use the draft layer (`--mtp`) without `--dflash`, and with two cards at most `--parallel 2`. The answers
 were the same in all of these.
+
+A prompt of 8160 tokens read while one other request is writing, by `--shared-chunk`, with the draft layer. The pauses are those
+between the writer's passes; without the prompt it writes 45 tokens/s with three cards and 36 with two:
+
+| cards | step | prompt | writer, tokens/s | usual pause | longest |
+|---|---|---|---|---|---|
+| three | 64 | 22.9 s | 13 | 0.17 s | 0.5 s |
+| | 128 | 17.4 s | 9.4 | 0.27 s | 0.7 s |
+| | 256 | 14.6 s | 5.5 | 0.45 s | 1.2 s |
+| | 512 | 13.0 s | 3.1 | 0.65 s | 1.7 s |
+| two | 64 | 46.0 s | 6.6 | 0.34 s | 0.9 s |
+| | 128 | 36.1 s | 4.5 | 0.52 s | 1.3 s |
+| | 256 | 28.4 s | 2.8 | 0.87 s | 1.8 s |
+| | 512 | 22.7 s | 1.8 | 1.42 s | 2.5 s |
+
+Larger steps copy the experts less often, so the writer too loses less time in all; its text comes in larger pieces. The default
+is 256 here; where nobody reads along, 512 is the fastest.
 
 ## Limits
 

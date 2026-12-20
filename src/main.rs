@@ -90,9 +90,10 @@ enum Cmd {
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=16))]
         parallel: u8,
         /// Prompt tokens read at a time while other requests are writing (a multiple of 16). Smaller: they are held up
-        /// less, and the prompt takes longer
-        #[arg(long, default_value_t = 128)]
-        shared_chunk: usize,
+        /// less, and the prompt takes longer. Default: 128; with Qwen3.8-Flash-Next 256, as larger steps share more copies of
+        /// experts
+        #[arg(long)]
+        shared_chunk: Option<usize>,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(short, long, default_value_t = 8080)]
@@ -280,8 +281,12 @@ fn main() -> Result<()> {
     memory_in_place();
     match Cli::parse().cmd {
         Cmd::Serve { m, parallel, shared_chunk, host, port, api_key } => {
-            ensure!(shared_chunk >= 16 && shared_chunk % 16 == 0, "--shared-chunk must be a multiple of 16");
+            ensure!(shared_chunk.is_none_or(|c| c >= 16 && c % 16 == 0), "--shared-chunk must be a multiple of 16");
             let (g, e) = load(&m, parallel as usize)?;
+            let shared_chunk = shared_chunk.unwrap_or(if model::geo().flash { 256 } else { 128 });
+            if parallel > 1 {
+                eprintln!("prompts are read {shared_chunk} tokens at a time while other requests are writing");
+            }
             let (tok, template) = (tokenizer::Tokenizer::new(&g)?, chat::Template::new(g.str("tokenizer.chat_template")?)?);
             let key = api_key.or_else(|| std::env::var("VEGA_API_KEY").ok());
             let name = g.str("general.name").unwrap_or("model").to_string();
