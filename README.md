@@ -234,6 +234,20 @@ Two cards have room for 200 to 210 of each layer's 512 experts, and the default 
 Reading is without the draft layer (`pulsar bench`), which takes places from the experts: with it, two cards read a prompt of
 8160 tokens of documents and code at 402, three at 923. Context 32768 costs two cards 1 to 2%.
 
+Long prompts on two cards, with `--ctx 65536` on the server, in tokens/s (single runs; writing is an answer of 45 tokens and a
+follow-up of 256):
+
+| prompt tokens | 8160 | 16368 | 32741 | 59990 |
+|---|---|---|---|---|
+| reading, with the draft layer | 390 | 392 | 393 | 371 |
+| reading, no drafts | 405 | 408 | 419 | 397 |
+| writing, with the draft layer | 31 to 35 | 30 to 33 | 34 to 36 | 33 to 34 |
+| writing, no drafts | 24 | 23 | 23 to 27 | 23 to 25 |
+
+So 59990 tokens take 160 s to read with the draft layer; a follow-up starts after half a second. This context leaves room for
+189 of each layer's experts with the draft layer and 196 to 198 without. After the 59990 tokens the greedy answer is
+llama.cpp's, all 45 tokens, read in chunks or a token at a time.
+
 Several requests at once (`serve --parallel`), eight mixed prompts with answers of up to 256 tokens, tokens/s in all:
 
 | requests at once | 1 | 2 | 4 |

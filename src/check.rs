@@ -310,7 +310,8 @@ pub fn paths(e: &mut Engine, text: &[i32], lengths: &[usize]) -> Result<()> {
             explain(e, &p)?;
         }
     }
-    // a conversation continued from a snapshot equals the one read in full
+    // a conversation continued from a snapshot equals, to the last bit, one read in the same steps without it. One read in
+    // other steps may part from both where rounding decides a tie between experts: that is printed, not judged
     let p: Vec<i32> = text.iter().cycle().take(700).copied().collect();
     let full = logits(e, &p, true)?;
     e.reset()?;
@@ -321,8 +322,14 @@ pub fn paths(e: &mut Engine, text: &[i32], lengths: &[usize]) -> Result<()> {
     ensure!(at == 600, "resumed at {at}, expected 600");
     e.read(&p[600..699], |_| true)?;
     e.step(p[699], Want::Logits)?;
-    println!("resumed from a snapshot: KL {:.2e}", kl(&full, e.logits(0)));
-    ensure!(kl(&full, e.logits(0)) < 0.05, "a resumed conversation differs from one read in full");
+    let resumed = e.logits(0).to_vec();
+    e.reset()?;
+    e.read(&p[..600], |_| true)?;
+    e.read(&p[600..699], |_| true)?;
+    e.step(p[699], Want::Logits)?;
+    let same = resumed == e.logits(0);
+    println!("resumed from a snapshot: {} the same steps without it; KL {:.2e} to one read in full", if same { "identical to" } else { "DIFFERS from" }, kl(&full, &resumed));
+    ensure!(same, "a resumed conversation differs from one read in the same steps");
     Ok(())
 }
 

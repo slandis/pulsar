@@ -24,7 +24,9 @@ Leave `--dflash` out. One card is refused. `--shared-chunk` is 256 by default he
 
 - Card 1 (44:00.0) hung twice at engine startup on 2026-12-19, before any output; the driver reset it. Cause unknown, not seen
   since. If it happens again: stop using the card, record the engine's state before restarting anything.
-- Not tested: Flash-Next on two cards with prompts above 16,000 tokens, contexts above 32768, or DFlash 2.
+- Not tested: Flash-Next on two cards with DFlash 2, or with long prompts and `--parallel 2`.
+- Tested on 2026-12-19: Flash-Next on two cards with prompts up to 65,322 tokens and `--ctx 65536`, one request at a time. Facts
+  found, follow-ups, the context limit and llama.cpp's answer (`ref60k.json`) were all right; speeds are in the README.
 
 ## Learned the hard way
 
@@ -32,6 +34,9 @@ Leave `--dflash` out. One card is refused. `--shared-chunk` is 256 by default he
 - The kernel moving memory the cards can reach freezes them; the memory policy and `HSA_USERPTR_FOR_PAGED_MEM=0` prevent it.
 - An expert cache needs slots for a third of a layer's experts (see `cache_plan` in `kernels/cache.h`).
 - Copying more experts at once, or prompt steps above 512 (`--chunk`), did not make Flash-Next faster.
+- Where a prompt is split into steps changes its logits a little, and at times a lot: 700 tokens read as 600 + 100 were KL 0.076
+  from those read in one go on two cards, without any snapshot. So `compare` holds a resumed conversation against the same steps
+  without the snapshot, to the last bit, and only prints how far one read in full is.
 - Windows of drafts and single steps may part at near ties between experts. `compare` tells that from bugs; do not loosen its
   limits.
 - `cargo test --release` does not rebuild `target/release/pulsar`.
