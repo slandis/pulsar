@@ -24,9 +24,11 @@ Leave `--dflash` out. One card is refused. `--shared-chunk` is 256 by default he
 
 - Card 1 (44:00.0) hung twice at engine startup on 2026-12-19, before any output; the driver reset it. Cause unknown, not seen
   since. If it happens again: stop using the card, record the engine's state before restarting anything.
-- Not tested: Flash-Next on two cards with DFlash 2, or with long prompts and `--parallel 2`.
+- Not tested: Flash-Next on two cards with DFlash 2.
 - Tested on 2026-12-19: Flash-Next on two cards with prompts up to 65,322 tokens and `--ctx 65536`, one request at a time. Facts
   found, follow-ups, the context limit and llama.cpp's answer (`ref60k.json`) were all right; speeds are in the README.
+- Tested on 2026-12-20: the same with `--parallel 2` and `--ctx 43008`, the most that fits with the draft layer, with prompts up to
+  42,630 tokens. Facts, follow-ups, answers against those alone and both conversations at the limit were all right.
 
 ## Learned the hard way
 
@@ -57,6 +59,7 @@ Scripts start their own server on port 18093 and write to `handoff/measure-out/`
 
 - `handoff/tools/single.sh`: MTP against MTP with DFlash 2, one request at a time (10 min)
 - `handoff/tools/par2.sh`: parallel requests on two cards (15 to 20 min)
+- `handoff/tools/longpar.sh`: long prompts with `--parallel 2` on two cards, at the longest context that fits (about 20 min)
 - `handoff/tools/shared.sh`: `--shared-chunk` sizes (15 to 20 min)
 - `pulsar compare -m MODEL --gpus all --drafts 0 --lengths 18 handoff/ref/flash_cmp.json`: every path against the others, and
   Flash-Next's answers against llama.cpp's. For Qwen4 add `--paths-only` and use `--lengths 66`; the answers in the file are

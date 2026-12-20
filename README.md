@@ -248,6 +248,20 @@ So 59990 tokens take 160 s to read with the draft layer; a follow-up starts afte
 189 of each layer's experts with the draft layer and 196 to 198 without. After the 59990 tokens the greedy answer is
 llama.cpp's, all 45 tokens, read in chunks or a token at a time.
 
+With `--parallel 2` two cards have room for at most 43008 tokens each with the draft layer, which leaves 182 of each layer's
+experts there, and 190 to 191 without drafts. Two prompts of 32745 tokens at once, `--ctx 43008`, single runs:
+
+| | with the draft layer | no drafts |
+|---|---|---|
+| first answer starts after | 85 s | 80 s |
+| second answer starts after | 174 s | 169 s |
+| reading, both, tokens/s | 376 | 387 |
+| two follow-ups at once, writing, tokens/s in all | 60 | 50 |
+
+Long prompts are read one after the other. A request that writes while one is read falls from about 33 to 2.5 tokens/s, with
+pauses of usually 0.9 and at most 1.6 s, and the prompt takes 122 s instead of 85 (`--shared-chunk` 256). With the draft layer the
+answers were the same as alone.
+
 Several requests at once (`serve --parallel`), eight mixed prompts with answers of up to 256 tokens, tokens/s in all:
 
 | requests at once | 1 | 2 | 4 |
