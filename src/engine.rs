@@ -454,26 +454,45 @@ impl Engine {
     fn choose_ctx(cfg: &Config, cards: &[Loaded], opt: &Options) -> Result<usize> {
         // `usual`: what leaves the experts that take turns a few more slots than they must have
         let (mut most, mut usual) = (usize::MAX, usize::MAX);
-        for c in cards {
-            let attn = c.layers.iter().filter(|l| cfg.attn[l.index]).count() + c.mtp.is_some() as usize;
+        // beside the context and the experts
+        let fixed = |c: &Loaded, chunk: usize, snapshots: usize, parallel: usize| {
             // activations: ~210 KiB a chunk token; snapshots: ~2.2 MiB a layer; half as much again for the larger model
-            let fixed = opt.chunk * ((230 << 10) + if c.mtp.is_some() { 76 << 10 } else { 0 } + if c.taps.is_some() { 100 << 10 } else { 0 }) + (opt.snapshots * c.layers.len() * 9 / 4 + 512) * (1 << 20)
+            let b = chunk * ((230 << 10) + if c.mtp.is_some() { 76 << 10 } else { 0 } + if c.taps.is_some() { 100 << 10 } else { 0 }) + (snapshots * c.layers.len() * 9 / 4 + 512) * (1 << 20)
                 // each further conversation: its recurrent states, the drafter's rings
-                + (opt.parallel - 1) * (c.layers.len() * (7 << 19) + if c.dflash.is_some() { 4 * dflash::ring_bytes() } else { 0 });
-            let fixed = if geo().flash { fixed * 3 / 2 + SPARE } else { fixed };
-            let free = c.gpu.mem()?.0.saturating_sub(fixed);
+                + (parallel - 1) * (c.layers.len() * (7 << 19) + if c.dflash.is_some() { 4 * dflash::ring_bytes() } else { 0 });
+            if geo().flash { b * 3 / 2 + SPARE } else { b }
+        };
+        // a card that is too small whatever the options, its free memory, and the least it needs
+        let mut small = None;
+        for (i, c) in cards.iter().enumerate() {
+            let attn = c.layers.iter().filter(|l| cfg.attn[l.index]).count() + c.mtp.is_some() as usize;
+            let room = c.gpu.mem()?.0;
+            let free = room.saturating_sub(fixed(c, opt.chunk, opt.snapshots, opt.parallel));
             let each: usize = c.layers.iter().chain(c.mtp.iter().map(|m| &m.layer)).filter_map(|l| l.moe.home.as_ref()).map(|h| h.each()).sum();
             let beside = |slots: usize| free.saturating_sub(slots * each) / (opt.parallel * ctx_bytes(attn) + opt.chunk);
             // the index scores take a quarter float a position for every chunk token
             most = most.min(beside(geo().experts / 2));
             usual = usual.min(beside(geo().experts * 9 / 16));
+            let least = fixed(c, 16, 0, 1) + geo().experts / 2 * each + 2048 * (ctx_bytes(attn) + 16);
+            if least > room && small.is_none() {
+                small = Some((i, room, least, each > 0));
+            }
         }
         let most = (most / 1024 * 1024).min(cfg.ctx_train);
+        if most < if opt.max_ctx.is_some() { 1024 } else { 2048 } {
+            let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
+            match small {
+                Some((i, room, least, homed)) => bail!(
+                    "the model does not fit on {} card(s): card {i} has {:.1} GiB free beside its weights and needs at least {:.1} GiB, for {}a short context and buffers. Use more cards (--gpus)",
+                    cards.len(), gib(room), gib(least), if homed { "half of its layers' experts, " } else { "" }
+                ),
+                None => bail!("no VRAM left for a context: use a smaller --parallel, --snapshots or --chunk"),
+            }
+        }
         match opt.max_ctx {
             Some(c) if c > most => bail!("a context of {c} tokens does not fit; at most {most} for each of {} conversation(s) with these cards and a chunk of {}", opt.parallel, opt.chunk),
             Some(c) => Ok(c.max(1024).next_multiple_of(1024)),
             None => {
-                ensure!(most >= 2048, "no VRAM left for a context");
                 // a longer one would take the place of experts, but a short one is of little use
                 Ok(if geo().flash { (usual / 1024 * 1024).clamp(most.min(16384), most.min(65536)) } else { most.min(131072) })
             }

@@ -221,7 +221,7 @@ prompts part at a choice where llama.cpp's own probabilities are close, or where
 ## Limits
 
 - Only the sizes of Qwen4-35B-A3B and Qwen3.8-Flash-Next; other models are refused at load. At least two 16 GB cards for
-  the first; the second has been run with three, and needs about 90 GiB of free system RAM.
+  the first. The second needs three, as half of its experts must fit on the cards, and about 90 GiB of free system RAM.
 - One request at a time unless `--parallel` says otherwise; more wait in a queue.
 - Text only: the vision file (mmproj) is not used.
 
