@@ -6,8 +6,8 @@ State on 2026-12-25: `main` holds all work, including the four-card figures. The
 
 An LLM inference engine and OpenAI-compatible server in Rust and HIP for AMD gfx900 cards. It was called `vega-moe` until
 `d2edded`. It runs Qwen4-35B-A3B (all in VRAM) and Qwen3.8-Flash-Next (experts in system RAM, cached on the cards).
-Nothing has ever been pushed and there is no remote. pulsar stays AMD gfx900 only: NVIDIA work went to a separate project,
-`~/lumen`, cloned on 2026-12-22 from the branch `cuda` here (a CUDA backend beside HIP, never merged; keep or delete it).
+Nothing has ever been pushed and there is no remote. pulsar stays AMD gfx900 only: a CUDA backend was tried on a branch in
+December 2026 and dropped without merging.
 
 ## Machine
 
