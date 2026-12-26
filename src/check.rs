@@ -699,7 +699,7 @@ pub fn draft_log(e: &mut Engine, tok: &crate::tokenizer::Tokenizer, t: &crate::c
             if tok.eos.contains(&next) {
                 break;
             }
-            let found = e.look_up(next, crate::engine::WINDOW - 1).to_vec();
+            let found = e.look_up(next, crate::engine::WINDOW - 1, &[]).to_vec();
             let g = e.draft(next, 3, 0.0, 0.0, &[])?;
             let b = if e.block(next)? { e.block_drafts(next, 7) } else { vec![] };
             rows.push(serde_json::json!({"t": next, "copy": found, "mtp": g.tokens.iter().zip(&g.shares).collect::<Vec<_>>(), "df": b}));
@@ -779,6 +779,17 @@ const PROMPTS: [(&str, &str); 10] = [
     ("quote", concat!("List the limits this document states, quoting each one exactly:\n\n", include_str!("bench_doc.txt"))),
 ];
 
+/// Two of the prompts that repeat parts of the question again, with their files as `cat -n` and a Read tool show them.
+fn numbered() -> Vec<(&'static str, String)> {
+    let number = |text: &str, sep: &str| text.lines().enumerate().map(|(i, l)| format!("{:>6}{sep}{l}\n", i + 1)).collect::<String>();
+    let (rename, file) = PROMPTS[6].1.split_once("\n\n").unwrap();
+    let (add, class) = PROMPTS[7].1.split_once("\n\n").unwrap();
+    vec![
+        ("edit -n", format!("{} (without the line numbers):\n\n{}", rename.trim_end_matches(':'), number(file, "\t"))),
+        ("extend →", format!("{add} Give it back without the line numbers.\n\n{}", number(class, "→"))),
+    ]
+}
+
 /// Writing speed on real prompts, without drafts and with each rule (`Engine::draft_min`, `draft_gain`, `lookup`).
 pub fn drafts(e: &mut Engine, tok: &crate::tokenizer::Tokenizer, t: &crate::chat::Template, p: &crate::sample::Params, n: usize, rules: &[(f32, f32, usize, f32)]) -> Result<()> {
     let max = e.drafts;
@@ -791,15 +802,16 @@ pub fn drafts(e: &mut Engine, tok: &crate::tokenizer::Tokenizer, t: &crate::chat
         (e.draft_min, e.draft_gain, e.lookup, e.block_from) = (min, gain, lookup, from);
         e.drafts = if rule.is_some() { max } else { 0 };
         println!("{}", rule.map_or("no drafts".into(), |r| format!("least chance {}, gain {}, lookup {}{}", r.0, r.1, r.2, if e.dflash().is_some() { format!(", DFlash from {}", r.3) } else { String::new() })));
-        let (mut tokens, mut secs) = ([0; 2], [0.0; 2]);
-        for (i, (name, text)) in PROMPTS.iter().enumerate() {
+        let (mut tokens, mut secs) = ([0; 3], [0.0; 3]);
+        let prompts = PROMPTS.iter().map(|(n, t)| (*n, t.to_string())).chain(numbered());
+        for (i, (name, text)) in prompts.enumerate() {
             let ids = tok.encode(&t.render(tok, &[serde_json::json!({"role": "user", "content": text})], None, Some("off"))?);
             e.reset()?;
             let mut p = p.clone();
             p.seed = Some(1);
             let s = crate::server::generate(e, tok, &ids, n, p, &[], |_| true)?;
             let w = s.generated - 1;
-            let k = (i >= 6) as usize;
+            let k = if i >= PROMPTS.len() { 2 } else { (i >= 6) as usize };
             tokens[k] += w;
             secs[k] += s.write_s;
             let mut note = String::new();
@@ -818,8 +830,8 @@ pub fn drafts(e: &mut Engine, tok: &crate::tokenizer::Tokenizer, t: &crate::chat
             }
             println!("    {name:<8} {:>6.1} {note}", w as f64 / s.write_s);
         }
-        println!("    all new  {:>6.1}\n    all rest {:>6.1}", tokens[0] as f64 / secs[0], tokens[1] as f64 / secs[1]);
-        crate::hip::report(e.first_gpu(), "writing, a token", tokens[0] + tokens[1]);
+        println!("    all new  {:>6.1}\n    all rest {:>6.1}\n    numbered {:>6.1}", tokens[0] as f64 / secs[0], tokens[1] as f64 / secs[1], tokens[2] as f64 / secs[2]);
+        crate::hip::report(e.first_gpu(), "writing, a token", tokens[0] + tokens[1] + tokens[2]);
     }
     Ok(())
 }

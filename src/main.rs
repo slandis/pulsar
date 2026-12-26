@@ -6,6 +6,7 @@ mod engram;
 mod gguf;
 mod hip;
 mod model;
+mod numbers;
 mod pack;
 mod sample;
 mod server;

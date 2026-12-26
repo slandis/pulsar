@@ -688,8 +688,9 @@ impl Engine {
     }
     /// Guesses up to `room` tokens after `next`, the token after those the caches hold, with all there is: the draft layer, the
     /// text so far and the DFlash drafter. The rule was chosen by replaying others over `draft-log`s.
-    pub fn guess(&mut self, next: i32, room: usize) -> Result<Guess> {
-        let found = self.look_up(next, self.lookup.min(room)).to_vec();
+    /// `aside`: the prompt as its files read without line numbers (`numbers::strip`), searched for copies as well.
+    pub fn guess(&mut self, next: i32, room: usize, aside: &[i32]) -> Result<Guess> {
+        let found = self.look_up(next, self.lookup.min(room), aside).to_vec();
         let ready = self.dflash().is_some_and(|d| d.from(self.tokens.len()).is_some());
         if !ready || self.drafts == 0 {
             return self.draft(next, self.drafts.min(room), self.draft_min, self.draft_gain, &found);
@@ -829,20 +830,33 @@ impl Engine {
     /// longest match wins, then the latest. Measured with `draft` agreeing on the first token: after 8 or more matching
     /// tokens 7 copied ones stand nine times in ten; after fewer the fourth stands less than half the time, which does
     /// not pay for a window wider than 4. Without its agreement a copy is nearly always wrong.
-    pub fn look_up(&self, next: i32, max: usize) -> &[i32] {
+    /// `aside` is searched too, after the context: of two matches as long, its own wins (it holds the text without line
+    /// numbers, which an answer that rewrites a file copies).
+    pub fn look_up<'a>(&'a self, next: i32, max: usize, aside: &'a [i32]) -> &'a [i32] {
         let t = &self.tokens;
-        let (mut best, mut at) = (2, 0);
         if max == 0 || t.len() < 3 {
             return &[];
         }
-        // t[i] plays the part of `next`
-        for i in (2..t.len() - 1).rev().filter(|i| t[*i] == next) {
-            let same = 1 + t[..i].iter().rev().zip(t.iter().rev()).take(31).take_while(|(a, b)| a == b).count();
-            if same > best {
-                (best, at) = (same, i + 1);
-                if same == 32 {
-                    break;
+        // where in `s` the context's end and `next` occur, s[i] playing the part of `next`: (matching tokens, after it)
+        let search = |s: &[i32], from: usize, to: usize| {
+            let (mut best, mut at) = (2, 0);
+            for i in (from..to).rev().filter(|i| s[*i] == next) {
+                let same = 1 + s[..i].iter().rev().zip(t.iter().rev()).take(31).take_while(|(a, b)| a == b).count();
+                if same > best {
+                    (best, at) = (same, i + 1);
+                    if same == 32 {
+                        break;
+                    }
                 }
+            }
+            (best, at)
+        };
+        let (mut best, mut at) = search(t, 2, t.len() - 1);
+        let mut from: &[i32] = t;
+        if aside.len() > 2 {
+            let (b, a) = search(aside, 1, aside.len() - 1);
+            if b >= best && b > 2 {
+                (best, at, from) = (b, a, aside);
             }
         }
         let n = match best {
@@ -850,7 +864,7 @@ impl Engine {
             3..8 => max.min(CHAIN),
             _ => max,
         };
-        &t[at..(at + n).min(t.len())]
+        &from[at..(at + n).min(from.len())]
     }
     pub fn first_gpu(&self) -> &Gpu {
         &self.cards[0].gpu

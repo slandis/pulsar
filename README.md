@@ -80,7 +80,9 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
   `--draft-gain` say when the layer's guesses are worth one.
 - Copying: when the last 3 or more tokens have occurred before in the conversation, the text that followed them there is a
   second source of guesses. It is used only when the draft layer's first guess agrees with it: 3 tokens, or 7 when 8 or
-  more tokens match. `--drafts 0` turns this off too.
+  more tokens match. `--drafts 0` turns this off too. Files the prompt shows with line numbers (`cat -n`, a Read tool's
+  `  41→`, `grep -n`, unified diffs) are also searched as they read without them (`src/numbers.rs`), as an answer that
+  rewrites one writes its lines without them; of two matches as long, that one wins.
 - DFlash 2 (`--dflash DRAFTER.gguf`, optional): a small model that guesses up to 7 tokens in one go, from what layers 20, 24,
   28, 32 and 36 feed their mixers (`src/dflash.rs`, `kernels/dflash.h`). The draft layer still gives the first guess; only
   where it gives that guess a chance of 0.8 or more (`--dflash-from`) the drafter runs too, and as many of its guesses are
@@ -221,6 +223,17 @@ With it, `--draft-min 0.5` writes new text about 2% faster (114.9 against 112.2 
 GGUF's own draft layer it is 1 to 3% slower, so the default stays 0.15. No `--dflash-from` from 0.5 to 0.95 makes DFlash 2
 worth its memory beside it (at best 117 for new text, and repeating text falls to 163), and more than 3 drafts are slower: a
 window of 5 tokens takes 25.7 ms against 20.0 for 4.
+
+Copying from files shown with line numbers, the same two prompts as "rename in a file" and "extend a class" with their files
+as `cat -n` and a Read tool show them (`drafts` prints them apart, as "numbered"; four cards, the new draft layer):
+
+| | rename, `cat -n` | extend, `→` | both |
+|---|---|---|---|
+| searching only the text as shown | 171.7 | 173.2 | 172.3 |
+| also without its line numbers | 245.0 | 231.6 | 239.1 |
+
+The rename now copies as it does from the file without numbers (252.3), every run of 7 copied tokens standing 27 times in
+27. The other prompts write as before, and every answer is the one written without drafts.
 
 ### Qwen3.8-Flash-Next
 

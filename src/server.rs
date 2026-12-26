@@ -96,6 +96,8 @@ struct Answer {
     /// what the engine runs, once the prompt is read: a token and the drafts after it, which came from `source`
     window: Vec<i32>,
     source: usize,
+    /// the prompt without its line numbers, for copying (`numbers::aside`), made when the first drafts are
+    aside: Option<Vec<i32>>,
     since: Instant,
     st: Stats,
 }
@@ -128,6 +130,7 @@ impl Answer {
             detok: Detok::default(),
             held: String::new(),
             window: vec![],
+            aside: None,
             source: 0,
             since,
             st: Stats { finish: "length", cached, generated: 0, read_s: 0.0, write_s: 0.0, tokens: vec![], tried: Default::default(), stood: Default::default(), runs: 0 },
@@ -215,7 +218,8 @@ impl Answer {
         }
         if let Some(t) = next {
             let room = (self.max - st.generated - 1).min(e.max_ctx - e.len() - 1);
-            let g = e.guess(t, room)?;
+            let aside = self.aside.get_or_insert_with(|| crate::numbers::aside(tok, &self.prompt));
+            let g = e.guess(t, room, aside)?;
             st.runs += 1;
             self.source = g.by as usize;
             self.window = vec![t];

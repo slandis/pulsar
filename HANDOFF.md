@@ -53,10 +53,14 @@ result), and exchanges the halves inside long-running kernels through flags in t
   two cards takes 3.7 us a round trip through card memory, 4.1 through pinned host memory. The 25 us of the expert split's
   round trip is therefore mostly pulsar's own (launches, events, the waiting kernel), and a layer split over all four cards,
   with some 80 exchanges a token, looks worth a try. It is a large change.
-- Smaller ones: copying that searches the prompt also without its line numbers (`cat -n`, `grep -n`, diffs), goes on after a
-  break with 2 matching tokens, and carries a renamed word into later copies; windows of up to 24 copied tokens; a layer's
-  router, experts and sum in one kernel; HIP graphs (1 to 2%).
-- Taken: the updated draft layer for Qwen4 (README).
+- Smaller ones: copying that goes on after a break with 2 matching tokens, and carries a renamed word into later copies; a
+  layer's router, experts and sum in one kernel; HIP graphs (1 to 2%); several requests' tokens in one pass, for serving.
+- Taken: the updated draft layer for Qwen4, and copying that also searches the prompt without its line numbers (README).
+- Tried and dropped on 2026-12-25: more than 3 drafts (a window of 5 tokens costs 25.7 ms against 20.0 for 4, so 4 to 6 drafts
+  were slower) and copied windows of 16 tokens. The latter need a 32-bit path for 16 tokens through the experts, the
+  recurrence and the attention (the 16-token kernels are the prompt's, in 16 bits), and a pass of 16 costs about twice one of
+  8 (a Q8_0 product 157 against 104 us; up to 144 experts against 72), which leaves little to gain. Worth another look
+  with the layer split.
 
 ## Learned the hard way
 
