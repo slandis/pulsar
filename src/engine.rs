@@ -208,12 +208,22 @@ struct PairMem {
     r: usize,
     seq: Cell<i32>,
     bad: u64,
+    /// a window's picks with the other card's struck
+    sel: Buf,
 }
 impl PairMem {
+    /// The next exchange's count, and where its values and flags lie in a mailbox at a given address.
+    fn next(&self) -> (i32, impl Fn(u64) -> u64, impl Fn(u64) -> u64) {
+        let seq = self.seq.get().wrapping_add(1);
+        self.seq.set(seq);
+        let (s, r) = ((seq & 1) as usize, self.r);
+        (seq, move |b: u64| b + (s * r * F) as u64, move |b: u64| b + ((2 * r + s * r / 64) * F) as u64)
+    }
     fn new(g: &Gpu, k: usize, r: usize, bad: u64) -> Result<Self> {
         let mb = g.alloc_uncached(2 * (r + r / 64) * F)?;
         g.zero(&mb)?;
-        Ok(Self { k, mb, far: 0, r, seq: Cell::new(0), bad })
+        let sel = g.alloc(WINDOW * geo().topk * F)?;
+        Ok(Self { k, mb, far: 0, r, seq: Cell::new(0), bad, sel })
     }
 }
 
@@ -1404,11 +1414,11 @@ impl Card {
     /// the other's half of a product.
     fn forward(&self, twin: Option<&Card>, t: usize, tb: usize, pos: usize, mut mode: i32, flip: usize, tail: Tail, want: Want, tapped: bool, team: Option<&Team>) -> Result<()> {
         let taps = self.taps.as_ref().filter(|_| tapped);
-        // only single tokens are split
+        // single tokens and windows are split, not prompts
         fn pass(c: &Card, t: usize, tb: usize, pos: usize, split: bool) -> Pass<'_> {
             Pass { g: &c.gpu, sc: &c.sc, t, tb, tbs: t.div_ceil(tb), pos, pair: c.pair.as_ref().filter(|_| split) }
         }
-        let split = twin.is_some() && tb == 1;
+        let split = twin.is_some() && tb <= 8 && t <= tb;
         let (p, q) = (pass(self, t, tb, pos, split), twin.map(|c| pass(c, t, tb, pos, split)));
         for (j, (l, cache)) in self.layers.iter().zip(&self.caches).enumerate() {
             let tap = taps.and_then(|m| Some((m, m.w.layers.iter().position(|i| *i == l.index)?)));
@@ -1448,7 +1458,8 @@ impl Card {
         ensure!(tb != 16, "logits come from single tokens and windows");
         p.combine(&h.hc, mode)?;
         p.hc(&h.hc)?;
-        p.mm_split(&h.out, self.sc.mixed.ptr, o.logits.ptr)?;
+        // a window's head is made whole on both cards: half its logits would take longer to pass than to make
+        if tb == 1 { p.mm_split(&h.out, self.sc.mixed.ptr, o.logits.ptr)? } else { p.mm(&h.out, 1, self.sc.mixed.ptr, o.logits.ptr)? }
         let n = h.out.groups * 64;
         p.argmax(&o.logits, n, -1, &o.best)?;
         // Pinned memory has a fixed address; the copies land before `sync` returns
@@ -1502,7 +1513,7 @@ pub struct Pass<'a> {
     pub tb: usize,
     pub tbs: usize,
     pub pos: usize,
-    /// a single token on a pair of cards: the large products are split between them
+    /// a single token or a window on a pair of cards: the large products are split between them
     pair: Option<&'a PairMem>,
 }
 
@@ -1542,17 +1553,15 @@ impl Pass<'_> {
         let Some(p) = self.pair else { return self.mm(m, 1, x, y) };
         let half = m.groups.div_ceil(2);
         let ((r0, n), (o0, on)) = if p.k == 0 { ((0, half), (half, m.groups - half)) } else { ((half, m.groups - half), (0, half)) };
-        ensure!(m.groups * 64 <= p.r, "a product of {} rows is larger than a pair's mailbox", m.groups * 64);
-        let seq = p.seq.get().wrapping_add(1);
-        p.seq.set(seq);
-        let s = (seq & 1) as usize;
-        let vals = |b: u64| b + (s * p.r * F) as u64;
-        let flags = |b: u64| b + ((2 * p.r + s * p.r / 64) * F) as u64;
+        ensure!(self.tbs == 1, "a pair splits single tokens and windows");
+        let tb = self.tb;
+        ensure!(m.groups * 64 * tb <= p.r, "a product of {} rows by {tb} tokens is larger than a pair's mailbox", m.groups * 64);
+        let (seq, vals, flags) = p.next();
         let sbs = m.cols / 256;
         let waves = if sbs % 8 == 0 { 8 } else { 4 };
         ensure!(sbs % waves == 0, "no kernel for {} columns", m.cols);
-        launch!(self.g, &format!("mmp_{}_{waves}", m.ty), (n, 1), 64 * waves; &m.buf, x, y, m.cols, m.groups, r0, vals(p.far), flags(p.far), seq)?;
-        launch!(self.g, "pair_take", (on, 1), 64; y, vals(p.mb.ptr), flags(p.mb.ptr), o0, seq, p.bad)
+        launch!(self.g, &format!("mmp_{}_{tb}_{waves}", m.ty), (n, 1), 64 * waves; &m.buf, x, y, m.cols, m.groups, r0, vals(p.far), flags(p.far), seq)?;
+        launch!(self.g, "pair_take", (on, 1), 64; y, vals(p.mb.ptr), flags(p.mb.ptr), o0, tb, seq, p.bad)
     }
     /// `mm` with only the matrix's first `groups` * 64 rows.
     pub fn mm_rows(&self, m: &Mat, groups: usize, x: u64, y: u64) -> Result<()> {
@@ -1748,6 +1757,9 @@ impl Pass<'_> {
         if tb > 1 {
             let (gu, down) = (format!("moe_guw_{}_{}", w.gate.ty, w.sh_gu.ty), format!("moe_downw_{}_{}", w.down.ty, w.sh_down.ty));
             let jobs = geo().topk * t + t.div_ceil(4);
+            if let Some(p) = self.pair {
+                return self.moe_pair(w, p, &gu, &down, sel);
+            }
             if let Some(m) = team
                 && let Some(x) = m.x
             {
@@ -1781,6 +1793,21 @@ impl Pass<'_> {
         }
         launch!(self.g, &format!("moe_gu1_{}_{}", w.gate.ty, w.sh_gu.ty), (picks * frg, 1), gub; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, sh_up, sel, &s.mixed, &s.moe_h)?;
         launch!(self.g, &format!("moe_down1_{}_{}", w.down.ty, w.sh_down.ty), (ng, 1), 64 * picks; &w.down.buf, &w.sh_down.buf, sel, &s.wsel, &s.moe_h, &s.y)
+    }
+    /// A window's experts on a pair: each card the picks of half the experts, then the two swap what they made
+    /// (kernels/pair.h); y bit for bit as one card makes it.
+    fn moe_pair(&self, w: &Moe, p: &PairMem, gu: &str, down: &str, sel: u64) -> Result<()> {
+        let (s, t, tb) = (self.sc, self.t, self.tb);
+        let (frg, ng, gub, picks) = (geo().ff / 64, geo().n / 64, geo().n / 4, geo().topk + 1);
+        ensure!(t * picks * geo().n <= p.r, "a window's experts are larger than a pair's mailbox");
+        let (seq, vals, flags) = p.next();
+        // card 0 also the shared expert, whose jobs come last
+        let jobs = geo().topk * t + if p.k == 0 { t.div_ceil(4) } else { 0 };
+        launch!(self.g, "pair_strike", (1, 1), 64; sel, &p.sel, p.k, t)?;
+        launch!(self.g, gu, (jobs * frg, 1), gub; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, w.sh_gu.buf.ptr + w.sh_up_off, &p.sel, &s.rows4, &s.moe_h, t)?;
+        launch!(self.g, down, (ng, jobs), 128; &w.down.buf, &w.sh_down.buf, &p.sel, &s.moe_h, &s.jy, t)?;
+        launch!(self.g, "pair_rows", (t * picks, 1), 256; &s.jy, &p.sel, p.k, vals(p.far), flags(p.far), vals(p.mb.ptr), flags(p.mb.ptr), seq, p.bad)?;
+        launch!(self.g, "moe_sumw", (ng, t), 64; &s.jy, &s.wsel, &s.y, tb)
     }
     /// One token's experts on all cards, each its rows of them (kernels/rows.h); y as `moe_few` leaves it, bit for bit.
     fn moe_rows(&self, w: &Moe, layer: usize, sel: u64, m: &Team, crew: &Crew, me: &Card) -> Result<()> {

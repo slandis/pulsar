@@ -7,9 +7,9 @@
 // Y[seg][row] = W[row][cols of seg] . X[cols of seg]. Block: (row group * segs + seg, token block); S waves share the
 // columns and meet in LDS. Y: [token block][segs][rows][TB]. C other than 4: a wave takes just C times 64 columns. The time of a
 // small product is that of one wave, so with several tokens more and shorter waves are faster
-// PAIR: the blocks are row groups rg0 .., and every row is also stored at the same place in `far` (kernels/pair.h)
-template <int TY, int TB, int S, int C = 4, bool PAIR = false>
-INL void mm_body(const u32* W, const float* X, float* Y, int cols, int segs, int rgs, int rg0 = 0, float* far = nullptr) {
+// rg0: the blocks are row groups rg0 .. (kernels/pair.h)
+template <int TY, int TB, int S, int C = 4>
+INL void mm_body(const u32* W, const float* X, float* Y, int cols, int segs, int rgs, int rg0 = 0) {
     const int rg = rg0 + blockIdx.x / segs, seg = blockIdx.x % segs, tb = blockIdx.y, w = wave(), l = lane();
     const int cells = cols / 64, per = C != 4 ? 1 : cells / 4 / S, mine = C != 4 ? C : per * 4;
     // weights in words a lane; a multiple of 256 columns before wave 0
@@ -31,15 +31,11 @@ INL void mm_body(const u32* W, const float* X, float* Y, int cols, int segs, int
 #pragma unroll
                 for (int k = 1; k < S; ++k) s += part[k][l][t];
                 y[t] = s;
-                if constexpr (PAIR) far[y - Y + t] = s;
             }
         }
     } else {
 #pragma unroll
-        for (int t = 0; t < TB; ++t) {
-            y[t] = a[t];
-            if constexpr (PAIR) far[y - Y + t] = a[t];
-        }
+        for (int t = 0; t < TB; ++t) y[t] = a[t];
     }
 }
 #define MM(TY, TB, S)                                                                                                  \

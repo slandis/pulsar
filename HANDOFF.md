@@ -105,6 +105,19 @@ result), and exchanges the halves inside long-running kernels through flags in t
   tokens/s after 128 / 1024 / 4096 tokens against 69.3 / 67.8 / 63.9 on four cards; with drafts (`pulsar drafts`) 100.4
   new, 149.2 repeating against 111.5 and 170.7, since windows are not cut and the four-card window expert split is off;
   reading 944 / 1503 / 1722 against 1151 / 2366 / 3066 (two stages, not four). PULSAR_PROFILE cannot run with pairs.
+- Two pairs, windows: windows of 4 and 8 split the same products (a window is one token block, so the other card's
+  rows are one stretch; `pair_send` copies a block's rows in 16 bytes a lane: storing each row's TB values straight to
+  the other card, words 4 TB bytes apart, made split windows slower than whole ones). The head stays whole for windows.
+  A window's experts: `pair_strike` deals its different experts out by number, the first two to card 1 (card 0 has the
+  shared expert, Q8_0, some two experts' weight), then by turns, so an expert's picks stay on one card; `pair_rows`
+  swaps the rows of jy each card made, and both sum all picks: bit for bit (dealt by parity card 0 had more, 21.4 ms
+  for a window of 4 against 20.4). Still as `--gpus 0,2` in every number of `compare`, with and without the draft
+  layer. Windows of 1 / 4 / 8 tokens 13.0 / 20.4 / 30.9 ms against 14.6 / 20.2 / 28.4 on four cards; with drafts 112.6
+  new, 168.9 repeating, 222.2 numbered against 111.5, 170.7, 235.6; without 78.9 / 76.8 / 71.4 after 128 / 1024 / 4096
+  tokens. Half a product is not half the time: half of ssm_out is 16 blocks on 64 compute units, half of qkv_gate 97
+  (one token: in 46.5 us, out 27.9 with events). 16 shorter waves were worse for the inputs (130 us for one token) and
+  3 to 6 us better for the outputs, at the price of the order of the sums: dropped. Next: a single token's experts on
+  the pair, some 1.6 ms a token less some 0.5 of swaps.
 - Smaller ones: copying that goes on after a break with 2 matching tokens, and carries a renamed word into later copies; a
   layer's router, experts and sum in one kernel; HIP graphs (1 to 2%); several requests' tokens in one pass, for serving.
 - Taken: the updated draft layer for Qwen4, and copying that also searches the prompt without its line numbers (README).
