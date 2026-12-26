@@ -82,6 +82,10 @@ struct ModelArgs {
     /// Needs room for that quarter of all experts on every card
     #[arg(long)]
     rows: bool,
+    /// With 4 cards, Qwen4-35B-A3B: cards 0 and 1 hold the first half of the layers, 2 and 3 the second, as two cards would,
+    /// and the two cards of a pair make half the rows each of a single token's large products
+    #[arg(long)]
+    pairs: bool,
 }
 
 #[derive(Subcommand)]
@@ -241,7 +245,7 @@ fn load(m: &ModelArgs, parallel: usize) -> Result<(gguf::Gguf, engine::Engine)> 
     let g = gguf::Gguf::open(&m.model)?;
     model::choose(&g)?;
     let gpus = open_gpus(m)?;
-    let opt = engine::Options { max_ctx: m.ctx, chunk: m.chunk, engram_in_ram: !m.engram_mmap, threads: m.threads as usize, low_cpu: m.low_cpu, snapshots: m.snapshots, parallel, drafts: m.drafts as usize, draft_min: m.draft_min, draft_gain: m.draft_gain, lookup: m.lookup as usize, block_from: m.dflash_from, split_from: m.split_from.unwrap_or(if parallel > 1 { 0 } else { 2 }), rows: m.rows };
+    let opt = engine::Options { max_ctx: m.ctx, chunk: m.chunk, engram_in_ram: !m.engram_mmap, threads: m.threads as usize, low_cpu: m.low_cpu, snapshots: m.snapshots, parallel, drafts: m.drafts as usize, draft_min: m.draft_min, draft_gain: m.draft_gain, lookup: m.lookup as usize, block_from: m.dflash_from, split_from: m.split_from.unwrap_or(if parallel > 1 { 0 } else { 2 }), rows: m.rows, pairs: m.pairs };
     ensure!(m.dflash.is_none() || m.drafts > 0, "--dflash works together with the model's draft layer: --drafts must not be 0");
     let df = m.dflash.as_deref().map(gguf::Gguf::open).transpose()?;
     let mg = if m.drafts > 0 { m.mtp.as_deref().map(gguf::Gguf::open).transpose()? } else { None };

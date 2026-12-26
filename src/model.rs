@@ -557,7 +557,8 @@ const DRAFTER_LOAD: usize = 1600 << 20;
 
 /// mtp: the file with the draft layer, if that is to be used: the model's own or another.
 /// `rows`: every card also holds its 1/P of every layer's experts (`Rows`), in place of the shares of the others' (`share`).
-pub fn load(g: &Gguf, cfg: &Config, gpus: Vec<Gpu>, mtp: Option<&Gguf>, df: Option<&Gguf>, share: bool, rows: bool, parallel: usize) -> Result<Vec<Loaded>> {
+/// `pairs`: four cards in two pairs, each pair the layers two cards would hold, both cards of a pair all of them.
+pub fn load(g: &Gguf, cfg: &Config, gpus: Vec<Gpu>, mtp: Option<&Gguf>, df: Option<&Gguf>, share: bool, rows: bool, pairs: bool, parallel: usize) -> Result<Vec<Loaded>> {
     let of = |g: &Gguf, l: usize| bytes_of(g, &g.names().filter(|n| n.starts_with(&format!("blk.{l}."))).cloned().collect::<Vec<_>>());
     let one = |l: usize| of(g, l);
     let layer_bytes = (0..cfg.layers).map(one).collect::<Result<Vec<_>>>()?;
@@ -576,7 +577,10 @@ pub fn load(g: &Gguf, cfg: &Config, gpus: Vec<Gpu>, mtp: Option<&Gguf>, df: Opti
     let n = gpus.len().min(cfg.layers);
     // Several requests keep all cards busy at once, and the last one also runs the DFlash drafter: it gets two layers fewer
     let busy = if parallel > 1 && df.is_some() { DRAFTER_LOAD } else { 0 };
-    let parts = split(&weights, head_bytes + draft_home * 3 / 5 + busy, n);
+    ensure!(!pairs || (n == 4 && !geo().flash && !rows && df.is_none() && parallel == 1), "--pairs needs 4 cards and Qwen4-35B-A3B, and goes without --rows, --dflash and --parallel");
+    let parts = split(&weights, head_bytes + draft_home * 3 / 5 + busy, if pairs { 2 } else { n });
+    let parts: Vec<_> = if pairs { parts.iter().flat_map(|r| [r.clone(), r.clone()]).collect() } else { parts };
+    let share = share && !pairs;
     ensure!(parts[0].contains(&cfg.ple_layer), "the engram layer {} must be on the first card", cfg.ple_layer);
     // A card's share of the others' experts, beside its own layers: only when every card has room left for a long context
     let mut extra = vec![0; n];

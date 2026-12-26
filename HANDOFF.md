@@ -94,6 +94,17 @@ result), and exchanges the halves inside long-running kernels through flags in t
   100 tokens/s against 70, near ruby's 113 on two MI25s. Four ways would halve the large products again but not the
   some 4 ms of small kernels and the floors, which is why stage 0's estimate was too high. Step 1: the large products
   and the head only, some 80 tokens/s.
+- Two pairs, step 1 (`--pairs`, branch `pairs`, 2026-12-26): cards 0+1 hold layers 0 to 21, 2+3 layers 22 to 39 and the
+  head, each card of a pair all its pair's weights (11.0 to 11.2 GiB). For a single token the large products (qkv_gate,
+  ssm_out, attention's qkv and output) and the head are cut by row groups: `mmp_*` (kernels/pair.h) writes each block's
+  rows also into the other card's uncached mailbox and raises a flag a block (release, system scope); `pair_take` waits
+  for the other card's flags and copies its rows in. Two mailboxes alternate by count, so no card overwrites what the
+  other has yet to read. The host queues the two cards of a pair layer by layer. Windows, prompts and drafts run whole on
+  both cards (the draft layer, on the last card only, never splits). Bit for bit as `--gpus 0,2` (200 tokens of `run`,
+  `compare --paths-only --lengths 66` with and without the draft layer). Writing without drafts 78.0 / 76.8 / 72.0
+  tokens/s after 128 / 1024 / 4096 tokens against 69.3 / 67.8 / 63.9 on four cards; with drafts (`pulsar drafts`) 100.4
+  new, 149.2 repeating against 111.5 and 170.7, since windows are not cut and the four-card window expert split is off;
+  reading 944 / 1503 / 1722 against 1151 / 2366 / 3066 (two stages, not four). PULSAR_PROFILE cannot run with pairs.
 - Smaller ones: copying that goes on after a break with 2 matching tokens, and carries a renamed word into later copies; a
   layer's router, experts and sum in one kernel; HIP graphs (1 to 2%); several requests' tokens in one pass, for serving.
 - Taken: the updated draft layer for Qwen4, and copying that also searches the prompt without its line numbers (README).
