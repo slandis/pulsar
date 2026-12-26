@@ -59,7 +59,18 @@ result), and exchanges the halves inside long-running kernels through flags in t
   pinned host memory 12, 17 and 48 us; as one kernel a round 10, 19 and 47 us. Two cards: 4, 5 and 12 us. A kernel costs at
   least 4.4 us back to back. Estimate from the profile of a token: products and experts a quarter each (at least 4.4 us a
   kernel) 2.9 ms, the kernels every card still runs 2.0 ms, some 200 gathers 1.4 ms: about 6.3 ms a token against 14.5,
-  so 125 to 155 tokens/s without drafts against 68. Stage 1, the experts split across all cards, is next.
+  so 125 to 155 tokens/s without drafts against 68.
+- Stage 1, on branch `split-stage0` (2026-12-25): `--rows` (2 or 4 cards, Qwen4) gives every card a quarter of the rows of
+  every expert (some 5 GiB more a card; `--split-from` is then off) and runs each single token's experts on all cards
+  (`kernels/rows.h`, `moe_rows` in src/engine.rs): `moe_gup` (the layer's card posts the token, every block posts its rows
+  of h to all cards) and `moe_downp` (the others post their rows of y to the layer's card), mailboxes in uncached memory on
+  each card, a flag a block, plain stores. Bit for bit the one-card answer: `compare --paths-only --lengths 66` with
+  `--drafts 0` matches `--split-from 0` in every number. But no faster: 66.9 to 68.9 tokens/s against 69.8 (with 7 kernels
+  a layer, 66.0). The one-token expert kernels are bound by the time their waves wait on memory (some 113 GB/s), not by
+  bytes: a quarter of the rows is a quarter of the blocks, each as slow, and the trades (some 25 us a layer) take the rest.
+  The stage-0 estimate is therefore wrong for one token; a gain would need each layer in fewer, larger kernels, as
+  ruby-gfx900 does. Not merged. One bench run hung (a card at 100 %, the others idle) and 8 runs after it did not; cause
+  not found, so `--rows` stays experimental. It cannot run under the profiler, which waits after each launch.
 - Smaller ones: copying that goes on after a break with 2 matching tokens, and carries a renamed word into later copies; a
   layer's router, experts and sum in one kernel; HIP graphs (1 to 2%); several requests' tokens in one pass, for serving.
 - Taken: the updated draft layer for Qwen4, and copying that also searches the prompt without its line numbers (README).

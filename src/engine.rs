@@ -7,7 +7,7 @@ use crate::engram::Tables;
 use crate::gguf::Gguf;
 use crate::hip::{Arg, Buf, Event, Gpu, Pinned};
 use crate::launch;
-use crate::model::{self, Attn, Config, Gdn, Hc, Home, Layer, Loaded, Mat, Mixer, Moe, Ple, Share, geo};
+use crate::model::{self, Attn, Config, Gdn, Hc, Home, Layer, Loaded, Mat, Mixer, Moe, Ple, Rows, Share, geo};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -170,11 +170,41 @@ struct Exchange {
 const BOX: usize = 1024 + WINDOW * 2048;
 const FLAG: usize = 1024;
 
-/// All cards at work on the experts of one card's layers.
+/// What the cards share when every one of them runs its rows of every expert for a single token (kernels/rows.h).
+struct Crew {
+    /// each card's mailbox
+    boxes: [u64; 4],
+    bad: Pinned<i32>,
+    seq: Cell<i32>,
+}
+
+/// A card's mailbox, and where it runs its rows of another card's layer.
+struct RowMem {
+    mb: Buf,
+    /// the mailboxes of all cards
+    bx: Buf,
+    sel: Buf,
+    ws: Buf,
+}
+impl RowMem {
+    fn new(g: &Gpu) -> Result<Self> {
+        let z = geo();
+        let picks = z.topk + 1;
+        // kernels/rows.h: MB_WORDS
+        let mb = g.alloc_uncached((2 * z.n + 128 + picks * z.ff + 4 + 4 * picks * z.ff / 128 + 4 * z.n / 64 + 64) * F)?;
+        g.zero(&mb)?;
+        Ok(Self { mb, bx: g.alloc(4 * 8)?, sel: g.alloc(64 * F)?, ws: g.alloc(64 * F)? })
+    }
+}
+
+/// All cards at work on the experts of one card's layers: with `x` a window's, with `crew` a single token's.
 struct Team<'a> {
-    x: &'a Exchange,
+    x: Option<&'a Exchange>,
+    crew: Option<&'a Crew>,
     cards: usize,
     home: usize,
+    /// the home card's own rows, with `crew`
+    me: Option<&'a Card>,
     others: Vec<(usize, &'a Card)>,
 }
 
@@ -233,6 +263,9 @@ struct Card {
     dflash: Option<Dflash>,
     /// by layer: this card's experts of other cards' layers
     shares: Vec<Option<Share>>,
+    /// by layer, all of them: this card's rows of the experts, and where it runs them (`Crew`)
+    rows: Vec<Rows>,
+    rmem: Option<RowMem>,
     tap: RefCell<Option<Vec<MoeTap>>>,
 }
 
@@ -343,6 +376,7 @@ pub struct Engine {
     /// windows of at least this many tokens run their experts on all cards
     pub split_from: usize,
     exchange: Option<Exchange>,
+    crew: Option<Crew>,
     tables: Tables,
     /// the tokens the caches hold
     tokens: Vec<i32>,
@@ -381,6 +415,8 @@ pub struct Options {
     pub block_from: f32,
     /// 0: the experts stay with their layers
     pub split_from: usize,
+    /// single tokens run every layer's experts on all cards, each card a quarter of their rows (kernels/rows.h)
+    pub rows: bool,
 }
 
 /// What `Engine::step` should bring back.
@@ -417,7 +453,7 @@ impl Engine {
         // the table and the weights load side by side
         let (tables, loaded) = std::thread::scope(|s| {
             let t = s.spawn(|| Tables::load(g, &cfg, opt.engram_in_ram));
-            let l = model::load(g, &cfg, gpus, (opt.drafts > 0 && cfg.mtp).then_some(mg.unwrap_or(g)), df, opt.split_from > 0, opt.parallel);
+            let l = model::load(g, &cfg, gpus, (opt.drafts > 0 && cfg.mtp).then_some(mg.unwrap_or(g)), df, opt.split_from > 0, opt.rows, opt.parallel);
             (t.join().expect("the engram loader panicked"), l)
         });
         let (tables, loaded) = (tables?, loaded?);
@@ -428,7 +464,26 @@ impl Engine {
         } else {
             None
         };
+        let crew = if loaded.iter().all(|l| !l.rows.is_empty()) {
+            let all: Vec<&Gpu> = loaded.iter().map(|l| &l.gpu).collect();
+            for g in &all {
+                ensure!(g.peers(&all)?, "card {} cannot reach the others' memory, which splitting the experts' rows needs", g.dev);
+            }
+            Some(Crew { boxes: [0; 4], bad: Pinned::new(1)?, seq: Cell::new(0) })
+        } else {
+            None
+        };
         let mut cards = loaded.into_iter().enumerate().map(|(i, l)| Card::new(l, &cfg, i == 0, max_ctx, opt.chunk, opt.parallel, &tables)).collect::<Result<Vec<_>>>()?;
+        let mut crew = crew;
+        if let Some(w) = &mut crew {
+            for (b, c) in w.boxes.iter_mut().zip(&cards) {
+                *b = c.rmem.as_ref().unwrap().mb.ptr;
+            }
+            for c in &cards {
+                c.gpu.put(c.rmem.as_ref().unwrap().bx.ptr, &w.boxes)?;
+                c.gpu.sync()?;
+            }
+        }
         for c in &mut cards {
             c.gpu.loaded(opt.low_cpu)?;
             if geo().flash {
@@ -436,7 +491,7 @@ impl Engine {
             }
         }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(opt.threads).thread_name(|i| format!("input {i}")).build()?;
-        let mut e = Engine { cfg, pool, max_ctx, chunk: opt.chunk, drafts: opt.drafts, draft_min: opt.draft_min, draft_gain: opt.draft_gain, lookup: opt.lookup, block_from: opt.block_from, tap_from: 0, split_from: opt.split_from, exchange, cards, tables, tokens: vec![], flip: 0, tail: Tail::default(), seq: 0, slot: 0, parked: vec![], flight: None, used: vec![0; opt.parallel], alone: true, snaps: vec![], clock: 0 };
+        let mut e = Engine { cfg, pool, max_ctx, chunk: opt.chunk, drafts: opt.drafts, draft_min: opt.draft_min, draft_gain: opt.draft_gain, lookup: opt.lookup, block_from: opt.block_from, tap_from: 0, split_from: opt.split_from, exchange, crew, cards, tables, tokens: vec![], flip: 0, tail: Tail::default(), seq: 0, slot: 0, parked: vec![], flight: None, used: vec![0; opt.parallel], alone: true, snaps: vec![], clock: 0 };
         for slot in 1..opt.parallel {
             let parts = e.cards.iter().map(|c| c.part(&e.cfg, max_ctx)).collect::<Result<_>>()?;
             e.parked.push(Parked { slot, parts, tokens: vec![], tap_from: 0, flip: 0, tail: Tail::default(), flight: None });
@@ -514,6 +569,9 @@ impl Engine {
     pub fn reset(&mut self) -> Result<()> {
         if let Some(x) = &mut self.exchange {
             x.bad[0] = 0;
+        }
+        if let Some(w) = &mut self.crew {
+            w.bad[0] = 0;
         }
         self.flight = None;
         self.tokens.clear();
@@ -870,7 +928,11 @@ impl Engine {
         &self.cards[0].gpu
     }
     pub fn sync(&self) -> Result<()> {
-        self.cards.iter().try_for_each(|c| c.gpu.sync())
+        self.cards.iter().try_for_each(|c| c.gpu.sync())?;
+        if let Some(w) = &self.crew {
+            ensure!(unsafe { std::ptr::read_volatile(&w.bad[0]) } == 0, "a card did not answer another with the experts' rows");
+        }
+        Ok(())
     }
 
     fn run(&mut self, toks: &[i32], tb: usize, want: Want) -> Result<()> {
@@ -921,11 +983,11 @@ impl Engine {
                 c.gpu.record(&b.taken[slot])?;
                 2
             };
-            let team = match &self.exchange {
-                Some(x) if split && (tb == 4 || tb == 8) && t >= self.split_from => {
-                    let others = before.iter().enumerate().chain(next.iter().enumerate().map(|(k, c)| (i + 1 + k, c))).collect();
-                    Some(Team { x, cards: i + 1 + next.len(), home: i, others })
-                }
+            let others = || before.iter().enumerate().chain(next.iter().enumerate().map(|(k, c)| (i + 1 + k, c))).collect();
+            let cards = i + 1 + next.len();
+            let team = match (&self.exchange, &self.crew) {
+                (Some(x), _) if split && (tb == 4 || tb == 8) && t >= self.split_from => Some(Team { x: Some(x), crew: None, cards, home: i, me: None, others: others() }),
+                (_, Some(w)) if split && tb == 1 => Some(Team { x: None, crew: Some(w), cards, home: i, me: Some(&*c), others: others() }),
                 _ => None,
             };
             c.forward(t, tb, pos, mode, flip, tail, want, tapped, team.as_ref())?;
@@ -1087,7 +1149,8 @@ impl Engine {
 
 impl Card {
     fn new(l: Loaded, cfg: &Config, first: bool, ctx: usize, chunk: usize, parallel: usize, tables: &Tables) -> Result<Self> {
-        let Loaded { gpu, layers, head, mtp, taps, dflash, shares } = l;
+        let Loaded { gpu, layers, head, mtp, taps, dflash, shares, rows } = l;
+        let rmem = if rows.is_empty() { None } else { Some(RowMem::new(&gpu)?) };
         let g = &gpu;
         let f = |per_token: usize| g.alloc(chunk * per_token * F);
         let caches = layers.iter().map(|l| Cache::new(g, cfg.attn[l.index], ctx)).collect::<Result<Vec<_>>>()?;
@@ -1197,7 +1260,7 @@ impl Card {
             }
             None => None,
         };
-        Ok(Card { gpu, layers, caches, sc, ple, inbox, sent, head, mtp, taps, dflash, shares, tap: RefCell::new(None) })
+        Ok(Card { gpu, layers, caches, sc, ple, inbox, sent, head, mtp, taps, dflash, shares, rows, rmem, tap: RefCell::new(None) })
     }
     /// Gives what is left of the card's memory to the experts with a home in system RAM, every layer as many slots, and fills them.
     fn open_slots(&mut self) -> Result<()> {
@@ -1561,8 +1624,10 @@ impl Pass<'_> {
         if tb > 1 {
             let (gu, down) = (format!("moe_guw_{}_{}", w.gate.ty, w.sh_gu.ty), format!("moe_downw_{}_{}", w.down.ty, w.sh_down.ty));
             let jobs = geo().topk * t + t.div_ceil(4);
-            if let Some(m) = team {
-                let (x, p) = (m.x, m.cards);
+            if let Some(m) = team
+                && let Some(x) = m.x
+            {
+                let p = m.cards;
                 let seq = x.seq.get().wrapping_add(1);
                 x.seq.set(seq);
                 let (boxes, flags, bad) = (x.boxes.as_ptr() as u64, x.flags.as_ptr() as u64, x.bad.as_ptr() as u64);
@@ -1585,8 +1650,32 @@ impl Pass<'_> {
             launch!(self.g, &down, (ng, jobs), 128; &w.down.buf, &w.sh_down.buf, sel, &s.moe_h, &s.jy, t)?;
             return launch!(self.g, "moe_sumw", (ng, t), 64; &s.jy, &s.wsel, &s.y, tb);
         }
+        if let Some(m) = team
+            && let (Some(c), Some(me)) = (m.crew, m.me)
+        {
+            return self.moe_rows(w, layer, sel, m, c, me);
+        }
         launch!(self.g, &format!("moe_gu1_{}_{}", w.gate.ty, w.sh_gu.ty), (picks * frg, 1), gub; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, sh_up, sel, &s.mixed, &s.moe_h)?;
         launch!(self.g, &format!("moe_down1_{}_{}", w.down.ty, w.sh_down.ty), (ng, 1), 64 * picks; &w.down.buf, &w.sh_down.buf, sel, &s.wsel, &s.moe_h, &s.y)
+    }
+    /// One token's experts on all cards, each its rows of them (kernels/rows.h); y as `moe_few` leaves it, bit for bit.
+    fn moe_rows(&self, w: &Moe, layer: usize, sel: u64, m: &Team, crew: &Crew, me: &Card) -> Result<()> {
+        let (s, p, home) = (self.sc, m.cards, m.home);
+        let seq = crew.seq.get().wrapping_add(1);
+        crew.seq.set(seq);
+        let bad = crew.bad.as_ptr() as u64;
+        let (picks, frg, ng, gub) = (geo().topk + 1, geo().ff / 64, geo().n / 64, geo().n / 4);
+        let (gu, down) = (format!("moe_gup_{}_{}", w.gate.ty, w.sh_gu.ty), format!("moe_downp_{}_{}", w.down.ty, w.sh_down.ty));
+        let run = |g: &Gpu, k: usize, r: &Rows, o: &RowMem, sel: u64, x: u64, ws: u64, y: u64| -> Result<()> {
+            g.bind()?;
+            launch!(g, &gu, (picks * frg / p, 1), gub; &r.gate.buf, &r.up.buf, &r.sh_gu.buf, r.sh_gu.buf.ptr + r.sh_up_off, sel, x, ws, &o.bx, p, k, home, seq, bad)?;
+            launch!(g, &down, (ng / p, 1), 64 * picks; &r.down.buf, &r.sh_down.buf, sel, ws, y, &o.bx, p, k, home, seq, bad)
+        };
+        for (k, c) in &m.others {
+            let o = c.rmem.as_ref().unwrap();
+            run(&c.gpu, *k, &c.rows[layer], o, o.sel.ptr, 0, o.ws.ptr, 0)?;
+        }
+        run(self.g, home, &me.rows[layer], me.rmem.as_ref().unwrap(), sel, s.mixed.ptr, s.wsel.ptr, s.y.ptr)
     }
     fn moe_many(&self, w: &Moe) -> Result<()> {
         let (s, t) = (self.sc, self.t);

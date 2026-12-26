@@ -1155,4 +1155,5 @@ TBS(F)
 #include "cache.h"
 #else
 #include "share.h"
+#include "rows.h"
 #endif

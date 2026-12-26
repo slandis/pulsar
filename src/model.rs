@@ -248,6 +248,18 @@ impl Home {
     }
 }
 
+/// A card's 1/P of every row of a layer's experts, for one token on all cards at once (kernels/rows.h): row groups
+/// k FF / P .. of each gate and up, k N / P .. of each down, and as much of the shared expert's.
+pub struct Rows {
+    pub gate: Mat,
+    pub up: Mat,
+    pub down: Mat,
+    /// the shared expert's gate rows then its up rows; `sh_up_off` is where the up rows start, in bytes
+    pub sh_gu: Mat,
+    pub sh_up_off: u64,
+    pub sh_down: Mat,
+}
+
 /// The experts a card runs for a layer of another card: every P-th.
 pub struct Share {
     pub gate: Mat,
@@ -350,6 +362,26 @@ impl Up<'_> {
             self.stack(&name, &(k..geo().experts).step_by(p).map(|e| (t, e * rows..(e + 1) * rows)).collect::<Vec<_>>())
         };
         Ok(Share { gate: part("gate", geo().n, geo().ff)?, up: part("up", geo().n, geo().ff)?, down: part("down", geo().ff, geo().n)? })
+    }
+    /// Card k's 1/p of the rows of layer `l`'s experts.
+    fn rows(&self, l: usize, k: usize, p: usize) -> Result<Rows> {
+        let z = geo();
+        let (fr, nr) = (z.ff / p, z.n / p);
+        let name = |s: &str| format!("blk.{l}.ffn_{s}.weight");
+        let part = |s: &str, cols: usize, rows: usize, take: usize| {
+            let t = self.g.shaped(&name(s), cols, rows * z.experts)?;
+            self.stack(&name(s), &(0..z.experts).map(|e| (t, e * rows + k * take..e * rows + (k + 1) * take)).collect::<Vec<_>>())
+        };
+        let (sg, su, sd) = (self.g.shaped(&name("gate_shexp"), z.n, z.ff)?, self.g.shaped(&name("up_shexp"), z.n, z.ff)?, self.g.shaped(&name("down_shexp"), z.ff, z.n)?);
+        let sh_gu = self.stack(&name("gate|up_shexp"), &[(sg, k * fr..(k + 1) * fr), (su, k * fr..(k + 1) * fr)])?;
+        Ok(Rows {
+            gate: part("gate_exps", z.n, z.ff, fr)?,
+            up: part("up_exps", z.n, z.ff, fr)?,
+            down: part("down_exps", z.ff, z.n, nr)?,
+            sh_up_off: sh_gu.buf.bytes as u64 / 2,
+            sh_gu,
+            sh_down: self.stack(&name("down_shexp"), &[(sd, k * nr..(k + 1) * nr)])?,
+        })
     }
     /// Columns `from` to `from + cols` of a matrix.
     pub fn columns(&self, name: &str, from: usize, cols: usize) -> Result<Mat> {
@@ -516,13 +548,16 @@ pub struct Loaded {
     pub dflash: Option<dflash::Weights>,
     /// by layer, for the other cards' layers; empty when the experts are not shared out
     pub shares: Vec<Option<Share>>,
+    /// by layer, all of them: this card's rows of the experts, when single tokens run on all cards (`rows`)
+    pub rows: Vec<Rows>,
 }
 
 /// The DFlash drafter's time on the last card, as bytes of layers that take as long. Measured with 3 to 6 requests at once.
 const DRAFTER_LOAD: usize = 1600 << 20;
 
 /// mtp: the file with the draft layer, if that is to be used: the model's own or another.
-pub fn load(g: &Gguf, cfg: &Config, gpus: Vec<Gpu>, mtp: Option<&Gguf>, df: Option<&Gguf>, share: bool, parallel: usize) -> Result<Vec<Loaded>> {
+/// `rows`: every card also holds its 1/P of every layer's experts (`Rows`), in place of the shares of the others' (`share`).
+pub fn load(g: &Gguf, cfg: &Config, gpus: Vec<Gpu>, mtp: Option<&Gguf>, df: Option<&Gguf>, share: bool, rows: bool, parallel: usize) -> Result<Vec<Loaded>> {
     let of = |g: &Gguf, l: usize| bytes_of(g, &g.names().filter(|n| n.starts_with(&format!("blk.{l}."))).cloned().collect::<Vec<_>>());
     let one = |l: usize| of(g, l);
     let layer_bytes = (0..cfg.layers).map(one).collect::<Result<Vec<_>>>()?;
@@ -545,6 +580,9 @@ pub fn load(g: &Gguf, cfg: &Config, gpus: Vec<Gpu>, mtp: Option<&Gguf>, df: Opti
     ensure!(parts[0].contains(&cfg.ple_layer), "the engram layer {} must be on the first card", cfg.ple_layer);
     // A card's share of the others' experts, beside its own layers: only when every card has room left for a long context
     let mut extra = vec![0; n];
+    ensure!(!rows || (!geo().flash && (n == 2 || n == 4)), "the experts' rows split over 2 or 4 cards, with Qwen4-35B-A3B");
+    let share = share && !rows;
+    let row_bytes = if rows { (0..cfg.layers).map(experts).sum::<Result<usize>>()? / n } else { 0 };
     if share && n >= 3 && !geo().flash {
         let mut fits = true;
         for ((x, gpu), r) in extra.iter_mut().zip(&gpus).zip(&parts) {
@@ -561,7 +599,7 @@ pub fn load(g: &Gguf, cfg: &Config, gpus: Vec<Gpu>, mtp: Option<&Gguf>, df: Opti
     for ((gpu, r), extra) in gpus.iter().zip(&parts).zip(&extra) {
         let own = if geo().flash { r.clone().map(experts).sum::<Result<usize>>()? } else { 0 };
         let home = own + if r.end == cfg.layers { draft_home } else { 0 };
-        let need = layer_bytes[r.clone()].iter().sum::<usize>() - own + if r.end == cfg.layers { head_bytes } else { 0 };
+        let need = layer_bytes[r.clone()].iter().sum::<usize>() - own + if r.end == cfg.layers { head_bytes } else { 0 } + row_bytes;
         let (free, total) = gpu.mem()?;
         let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
         eprintln!(
@@ -571,7 +609,7 @@ pub fn load(g: &Gguf, cfg: &Config, gpus: Vec<Gpu>, mtp: Option<&Gguf>, df: Opti
                 (true, false) => " + head",
                 _ => "",
             },
-            gib(need), if home > 0 { format!(" and {:.1} GiB of experts in system RAM", gib(home)) } else if sharing { format!(" and {:.1} GiB of the others' experts", gib(*extra)) } else { String::new() }, gib(free), gib(total)
+            gib(need), if home > 0 { format!(" and {:.1} GiB of experts in system RAM", gib(home)) } else if sharing { format!(" and {:.1} GiB of the others' experts", gib(*extra)) } else if rows { format!(", {:.1} of them its rows of all experts", gib(row_bytes)) } else { String::new() }, gib(free), gib(total)
         );
         if need * 103 / 100 + (1 << 30) > free {
             bail!("the weights do not fit: card {} would need {:.1} GiB and has {:.1} GiB free. Use more cards or a smaller quantization", gpu.dev, gib(need) + 1.0, gib(free));
@@ -621,7 +659,8 @@ pub fn load(g: &Gguf, cfg: &Config, gpus: Vec<Gpu>, mtp: Option<&Gguf>, df: Opti
                     } else {
                         vec![]
                     };
-                    Ok(Loaded { gpu, layers, head, mtp, taps, dflash, shares })
+                    let rows = if rows { (0..cfg.layers).map(|l| up.rows(l, k, n)).collect::<Result<_>>()? } else { vec![] };
+                    Ok(Loaded { gpu, layers, head, mtp, taps, dflash, shares, rows })
                 })
             })
             .collect();

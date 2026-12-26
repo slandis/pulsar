@@ -17,6 +17,9 @@ unsafe extern "C" {
     fn hipSetDeviceFlags(flags: c_uint) -> c_int;
     fn hipMemGetInfo(free: *mut usize, total: *mut usize) -> c_int;
     fn hipMalloc(p: *mut Ptr, n: usize) -> c_int;
+    fn hipExtMallocWithFlags(p: *mut Ptr, n: usize, flags: c_uint) -> c_int;
+    fn hipDeviceCanAccessPeer(can: *mut c_int, dev: c_int, peer: c_int) -> c_int;
+    fn hipDeviceEnablePeerAccess(peer: c_int, flags: c_uint) -> c_int;
     fn hipFree(p: Ptr) -> c_int;
     fn hipHostMalloc(p: *mut Ptr, n: usize, flags: c_uint) -> c_int;
     fn hipHostFree(p: Ptr) -> c_int;
@@ -201,6 +204,31 @@ impl Gpu {
         let e = unsafe { hipMalloc(&mut p, bytes.max(64)) };
         ck(e, &format!("allocating {:.1} MiB on device {}", bytes as f64 / 1048576.0, self.dev))?;
         Ok(Buf { ptr: p as u64, bytes })
+    }
+    /// Memory that no cache of this card holds, for flags and values other cards write into it (`peers`).
+    pub fn alloc_uncached(&self, bytes: usize) -> Result<Buf> {
+        self.bind()?;
+        let mut p = null_mut();
+        let e = unsafe { hipExtMallocWithFlags(&mut p, bytes.max(64), 3) }; // 3: hipDeviceMallocUncached
+        ck(e, &format!("allocating {:.1} MiB of uncached memory on device {}", bytes as f64 / 1048576.0, self.dev))?;
+        Ok(Buf { ptr: p as u64, bytes })
+    }
+    /// Lets this card's kernels reach the memory of every card in `all`; false if one cannot.
+    pub fn peers(&self, all: &[&Gpu]) -> Result<bool> {
+        self.bind()?;
+        for o in all.iter().filter(|o| o.dev != self.dev) {
+            let mut can = 0;
+            ck(unsafe { hipDeviceCanAccessPeer(&mut can, self.dev as c_int, o.dev as c_int) }, "hipDeviceCanAccessPeer")?;
+            if can == 0 {
+                return Ok(false);
+            }
+            let e = unsafe { hipDeviceEnablePeerAccess(o.dev as c_int, 0) };
+            if e != 0 && e != 704 {
+                // 704: hipErrorPeerAccessAlreadyEnabled
+                ck(e, "hipDeviceEnablePeerAccess")?;
+            }
+        }
+        Ok(true)
     }
     pub fn zeros(&self, bytes: usize) -> Result<Buf> {
         let b = self.alloc(bytes)?;
