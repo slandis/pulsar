@@ -217,6 +217,10 @@ The draft layer of 2026-12-07 (`--mtp`, above), four cards, same session, writin
 Code goes from 121 to 151, extending a class from 180 to 198. Its third drafts held 51 times in 60 on the code prompt, against
 16 in 46; a draft takes 1.20 ms instead of 1.13 (Q8_0 against the GGUF's Q5_K). Alone it is about as fast as the old one with
 DFlash 2 (119 and 168 in the run above), and DFlash 2 adds little to it: its rule (`--dflash-from`) was chosen with the old one.
+With it, `--draft-min 0.5` writes new text about 2% faster (114.9 against 112.2 tokens/s, repeating text the same); with the
+GGUF's own draft layer it is 1 to 3% slower, so the default stays 0.15. No `--dflash-from` from 0.5 to 0.95 makes DFlash 2
+worth its memory beside it (at best 117 for new text, and repeating text falls to 163), and more than 3 drafts are slower: a
+window of 5 tokens takes 25.7 ms against 20.0 for 4.
 
 ### Qwen3.8-Flash-Next
 
