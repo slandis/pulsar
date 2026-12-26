@@ -66,11 +66,18 @@ result), and exchanges the halves inside long-running kernels through flags in t
   of h to all cards) and `moe_downp` (the others post their rows of y to the layer's card), mailboxes in uncached memory on
   each card, a flag a block, plain stores. Bit for bit the one-card answer: `compare --paths-only --lengths 66` with
   `--drafts 0` matches `--split-from 0` in every number. But no faster: 66.9 to 68.9 tokens/s against 69.8 (with 7 kernels
-  a layer, 66.0). The one-token expert kernels are bound by the time their waves wait on memory (some 113 GB/s), not by
-  bytes: a quarter of the rows is a quarter of the blocks, each as slow, and the trades (some 25 us a layer) take the rest.
-  The stage-0 estimate is therefore wrong for one token; a gain would need each layer in fewer, larger kernels, as
-  ruby-gfx900 does. Not merged. One bench run hung (a card at 100 %, the others idle) and 8 runs after it did not; cause
-  not found, so `--rows` stays experimental. It cannot run under the profiler, which waits after each launch.
+  a layer, 66.0). Timed with `PULSAR_EVENTS=1` (below), less some 7 us an event pair adds, on the layer's card a layer:
+  gate | up 44 to 51 us on one card (10.6 MB, some 240 GB/s), 37 to 38 us split (2.65 MB, some 70 GB/s); down some 30 us
+  on one card, some 45 us split with the waits for the others' h and y (27 us on the others). A quarter of the rows is a
+  quarter of the blocks, 18 gate | up blocks for 64 compute units, each as slow as before; the trades take the rest. The
+  experts are some 3.7 of the 18.1 ms a token takes timed with events, so even a perfect split would give some 85 tokens/s.
+  To gain, a card would have to spread its quarter over some 72 blocks again (more waves a row group, fewer columns each),
+  which changes the order of the sums (one fma chain a row), so no longer bit for bit; the same could help the one-card
+  gate | up kernels. The stage-0 estimate is therefore wrong for one token. Not merged. One bench run hung (a card at 100 %, the others idle) and 8 runs after it did not; cause
+  not found, so `--rows` stays experimental. It cannot run under PULSAR_PROFILE, which waits after each launch.
+- `PULSAR_EVENTS=1` (src/hip.rs): every launch on a card's main stream is timed between two events, by kernel and card,
+  with nothing waiting, so kernels that wait for other cards can be timed; `Gpu::tag` adds a label (`moe_rows` tags " home"
+  and " other"). Each launch costs some 7 us more, and writing runs at some 48 tokens/s instead of 70.
 - Smaller ones: copying that goes on after a break with 2 matching tokens, and carries a renamed word into later copies; a
   layer's router, experts and sum in one kernel; HIP graphs (1 to 2%); several requests' tokens in one pass, for serving.
 - Taken: the updated draft layer for Qwen4, and copying that also searches the prompt without its line numbers (README).

@@ -1673,9 +1673,14 @@ impl Pass<'_> {
         };
         for (k, c) in &m.others {
             let o = c.rmem.as_ref().unwrap();
+            c.gpu.tag(" other");
             run(&c.gpu, *k, &c.rows[layer], o, o.sel.ptr, 0, o.ws.ptr, 0)?;
+            c.gpu.tag("");
         }
-        run(self.g, home, &me.rows[layer], me.rmem.as_ref().unwrap(), sel, s.mixed.ptr, s.wsel.ptr, s.y.ptr)
+        self.g.tag(" home");
+        run(self.g, home, &me.rows[layer], me.rmem.as_ref().unwrap(), sel, s.mixed.ptr, s.wsel.ptr, s.y.ptr)?;
+        self.g.tag("");
+        Ok(())
     }
     fn moe_many(&self, w: &Moe) -> Result<()> {
         let (s, t) = (self.sc, self.t);
