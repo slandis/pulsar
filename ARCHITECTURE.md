@@ -39,6 +39,8 @@ rocBLAS or other libraries are used. Every kernel is in `kernels/`.
 | `engine.hip` | the forward pass: matrix products, hyper-connections, gated DeltaNet (`gdn_core`, `gdn_scan`), attention and its indexer, experts (`moe_*`), engram, output, draft layer. Includes the rest. |
 | `half.h` | products in packed 16-bit floats for prompts |
 | `share.h` | a window's experts spread over all cards |
+| `pair.h` | `--pairs`: the large products and the experts made half on each card of a pair, and the swaps of halves |
+| `rows.h` | `--rows` (experimental): every expert's rows over all cards for single tokens |
 | `cache.h` | Flash-Next's expert cache: the cards decide and do the copies from system RAM themselves |
 | `dflash.h` | the DFlash 2 drafter |
 | `grids.h` | the IQ3_XXS / IQ2_S lookup grids |
@@ -94,7 +96,7 @@ large products). This leads to four limits:
      however many blocks the kernel has. Found with in-kernel clock stamps; `s_memrealtime` runs at 27 MHz.
    - So the experts (8 + 1 small matrices a layer) are bound by latency, not bandwidth. One token's gate and up take
      41–51 us a layer and its down about 30 us. All the experts together are about 3.7 of the 18.1 ms a token takes when
-     every launch is timed with events (`PULSAR_EVENTS=1`, branch `split-stage0`).
+     every launch is timed with events (`PULSAR_EVENTS=1`).
 4. **Exchanges between cards cost time.** The window expert split's round trip is about 25 us, most of it pulsar's own
    (launches, events, the waiting kernel) rather than the bus.
 
@@ -121,23 +123,32 @@ The answer is to make each pass carry more than one token, not to make one token
 With the experts split, copying, the draft layer and DFlash 2, writing reaches 114–119 tokens/s on new text and 168–177 on
 repeating text, against 68 without drafts.
 
-### The layer split (research, not merged)
+### The layer split
 
 Another gfx900 engine (`~/ruby-gfx900`) writes Qwen4 at 113 tokens/s without drafts on two MI25s. It does this by cutting
 every matrix, experts included, by rows over both cards, and exchanging the halves through flags inside long-running
-kernels. Each card then reads half the weights of every token. The attempt here is on branches `split-stage0` (stages 0
-and 1, the event timer) and `wide-gu` (built on it); HANDOFF.md on those branches has the details:
+kernels. Each card then reads half the weights of every token. Three attempts here, in order (HANDOFF.md has the details):
 
 - **Stage 0** (`handoff/tools/gather.hip`): four cards gather a 2 KB vector inside one kernel in 7 us a round. From that,
   about 6.3 ms a token looked reachable, against 14.5.
-- **Stage 1** (`--rows`, `kernels/rows.h`): every expert's rows over all four cards. The output is bit for bit the one-card
-  answer, but no faster (69.9 against 70.5 tokens/s). A quarter of the rows still costs a wave about 10 us per column
-  block. Posting the token, waiting for the others' rows and gathering the results add back about what was saved.
-- **What this shows:** for one token, the split only pays where it shortens each wave's chain of column blocks, not where
-  it only divides rows. `kernels/wide.h` on `wide-gu` does that on one card, with each wave reading one column block
-  instead of two, and gains about 1% (71.4 against 70.5).
-- **Not tried:** fusing gate/up and down into one kernel with one column block a down wave, estimated at about 74
-  tokens/s; and splitting the attention and recurrent layers, which are most of the remaining time.
+- **Stage 1** (`--rows`, `kernels/rows.h`, experimental): every expert's rows over all four cards. The output is bit for
+  bit the one-card answer, but no faster (69.9 against 70.5 tokens/s). A quarter of the rows still costs a wave about 10
+  us per column block. Posting the token, waiting for the others' rows and gathering the results add back about what was
+  saved. For one token, a split pays only where it shortens each wave's chain of column blocks, or where a product has
+  blocks to spare. (`kernels/wide.h` on branch `wide-gu` shortens the chain on one card, with each wave reading one
+  column block instead of two: about 1%, 71.4 against 70.5; not merged.)
+- **Two pairs** (`--pairs`, `kernels/pair.h`): the pipeline of two cards, each stage held by a pair of cards. The two cards
+  of a pair run the same passes, interleaved layer by layer by the host so neither waits long. Each makes half the row
+  groups of the large products (and of a single token's head) and stores them straight into the other card's uncached
+  mailbox, raising a flag per block there; `pair_take` waits for the other's flags and copies its half in. Two mailbox
+  halves alternate by exchange count, so neither card can overwrite what the other still has to read. The experts: a
+  single token's by rows (half of gate | up, swapped as `h`, then half of down's rows of `y`); a window's by expert, dealt
+  out by number (card 1 first, as card 0 has the shared expert), with the rows of every pick swapped so both cards sum
+  all of them in the same order. Everything is bit for bit two cards' answer. Writing without drafts goes from 69 to 84
+  tokens/s; with drafts it is even with four cards, because windows have more of the small kernels both cards run whole,
+  and half of a product with few row groups (16 blocks of ssm_out's half) is not half the time.
+- **Not tried:** splitting the hyper-connections' products, which needs the 8192-wide residual split too; splitting the
+  recurrent and attention cores by heads; fusing gate/up and down into one kernel.
 
 ## Flash-Next: experts from system RAM
 

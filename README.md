@@ -25,7 +25,10 @@ add `--mtp mtp-Qwen4-35B-A3B-1207-Q8_0.gguf` (873 MiB, from `Goldd1/Qwen4-35B-A3
 
 `--gpus all` ignores `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES`; without `--gpus` they apply. Other options:
 `--ctx`, `--chunk`, `--snapshots`, `--drafts 0` (no drafting), `--lookup 0` (no copying), `--engram-mmap` (leave the table in its file, in the page cache), `--threads N` (CPU threads that prepare the input, 8 by default; loading uses every core), `--low-cpu` (sleep while waiting for the cards); for `serve` also
-`--host`, `--port`, `--api-key`, `--parallel N` (requests worked on at once, 1 by default), `--shared-chunk`. `PULSAR_PROFILE=1` with `bench` prints the time of every kernel.
+`--host`, `--port`, `--api-key`, `--parallel N` (requests worked on at once, 1 by default), `--shared-chunk`; `--pairs` with
+four cards and Qwen4-35B-A3B (below). `PULSAR_PROFILE=1` with `bench` prints the time of every kernel, waiting for each
+launch; `PULSAR_EVENTS=1` times them with events instead, without waiting, which also works where kernels wait for other
+cards (`--pairs`). `--rows` (2 or 4 cards, Qwen4) is an experiment: no faster, and one run of it hung.
 
 The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/completions`, `/v1/models` and `/health`.
 
@@ -51,6 +54,13 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
   copies and events take 45 between two cards. Single tokens are not split: a third of the experts takes over half the
   time. `--split-from 0` turns this off and saves the memory; it is off by itself where the experts do not fit (2 cards).
   If a card does not answer, the request fails after about 20 s and the next one starts clean.
+- `--pairs` (four cards, Qwen4-35B-A3B): cards 0 and 1 hold the first 22 layers and cards 2 and 3 the rest and the head,
+  each card all of its pair's weights, as two cards would. Within a pair the two cards run the same layers, and each
+  makes half of every large product (the recurrent layers' and attention's inputs and outputs, and a single token's
+  head) and half of the experts: a single token's by rows, a window's by expert. Each card stores its half straight into
+  the other's uncached memory and raises a flag a block there; a small kernel waits for the other's flags and copies its
+  half in (`kernels/pair.h`). Every value is made as one card makes it, so the answers are bit for bit those of two
+  cards. Prompts are not split, and read at two cards' speed.
 - With `--parallel` above 1, each request has its own caches and their passes follow each other through the cards, so that the
   cards work on different requests at the same time; a pass still holds one request's tokens only. Answers are the same as
   alone, but for the rounding of prompts read in smaller steps (below). Memory for every request is set aside at the start, which can shorten the default context. The experts are not
@@ -234,6 +244,19 @@ as `cat -n` and a Read tool show them (`drafts` prints them apart, as "numbered"
 
 The rename now copies as it does from the file without numbers (252.3), every run of 7 copied tokens standing 27 times in
 27. The other prompts write as before, and every answer is the one written without drafts.
+
+Two pairs (`--pairs`, 2026-12-26), against the four cards above, the new draft layer; writing in tokens/s (`pulsar bench
+--drafts 0` after prompts of 128, 1024 and 4096 tokens, and `pulsar drafts`):
+
+| | 128 | 1024 | 4096 | new text | repeating text | numbered |
+|---|---|---|---|---|---|---|
+| four cards | 69.3 | 67.8 | 63.9 | 111.5 | 170.7 | 235.6 |
+| two pairs | 83.7 | 81.6 | 72.9 | 112.6 | 168.7 | 219.8 |
+
+A single token takes 12.2 ms against 14.6, a window of 4 tokens 20.5 against 20.2 and one of 8 31.0 against 28.4: the
+small kernels both cards of a pair run whole weigh more in a window. Half a product is not half the time either, as half
+of a 2048-row product is only 16 blocks for 64 compute units. Reading is slower, with two stages instead of four: 949,
+1585 and 1732 tokens/s after 128, 1024 and 4096 tokens, against 1151, 2366 and 3066.
 
 ### Qwen3.8-Flash-Next
 

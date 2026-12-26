@@ -1,6 +1,6 @@
 # Handoff: pulsar
 
-State on 2026-12-25: `main` holds all work, including the four-card figures. The README has the design, options and all speeds; this has what it does not.
+State on 2026-12-26: `main` holds all work, including the four-card figures and `--pairs` (two pairs of cards). Only `wide-gu` is left unmerged. The README has the design, options and all speeds; this has what it does not.
 
 ## What it is
 
@@ -60,7 +60,7 @@ result), and exchanges the halves inside long-running kernels through flags in t
   least 4.4 us back to back. Estimate from the profile of a token: products and experts a quarter each (at least 4.4 us a
   kernel) 2.9 ms, the kernels every card still runs 2.0 ms, some 200 gathers 1.4 ms: about 6.3 ms a token against 14.5,
   so 125 to 155 tokens/s without drafts against 68.
-- Stage 1, on branch `split-stage0` (2026-12-25): `--rows` (2 or 4 cards, Qwen4) gives every card a quarter of the rows of
+- Stage 1 (2026-12-25, merged with `--pairs` on 2026-12-26): `--rows` (2 or 4 cards, Qwen4) gives every card a quarter of the rows of
   every expert (some 5 GiB more a card; `--split-from` is then off) and runs each single token's experts on all cards
   (`kernels/rows.h`, `moe_rows` in src/engine.rs): `moe_gup` (the layer's card posts the token, every block posts its rows
   of h to all cards) and `moe_downp` (the others post their rows of y to the layer's card), mailboxes in uncached memory on
@@ -73,7 +73,7 @@ result), and exchanges the halves inside long-running kernels through flags in t
   experts are some 3.7 of the 18.1 ms a token takes timed with events, so even a perfect split would give some 85 tokens/s.
   To gain, a card would have to spread its quarter over some 72 blocks again (more waves a row group, fewer columns each),
   which changes the order of the sums (one fma chain a row), so no longer bit for bit; the same could help the one-card
-  gate | up kernels. The stage-0 estimate is therefore wrong for one token. Not merged. One bench run hung (a card at 100 %, the others idle) and 8 runs after it did not; cause
+  gate | up kernels (branch `wide-gu`, not merged). The stage-0 estimate is therefore wrong for one token. One bench run hung (a card at 100 %, the others idle) and 8 runs after it did not; cause
   not found, so `--rows` stays experimental. It cannot run under PULSAR_PROFILE, which waits after each launch.
 - `PULSAR_EVENTS=1` (src/hip.rs): every launch on a card's main stream is timed between two events, by kernel and card,
   with nothing waiting, so kernels that wait for other cards can be timed; `Gpu::tag` adds a label (`moe_rows` tags " home"
@@ -94,7 +94,7 @@ result), and exchanges the halves inside long-running kernels through flags in t
   100 tokens/s against 70, near ruby's 113 on two MI25s. Four ways would halve the large products again but not the
   some 4 ms of small kernels and the floors, which is why stage 0's estimate was too high. Step 1: the large products
   and the head only, some 80 tokens/s.
-- Two pairs, step 1 (`--pairs`, branch `pairs`, 2026-12-26): cards 0+1 hold layers 0 to 21, 2+3 layers 22 to 39 and the
+- Two pairs, step 1 (`--pairs`, 2026-12-26, on main): cards 0+1 hold layers 0 to 21, 2+3 layers 22 to 39 and the
   head, each card of a pair all its pair's weights (11.0 to 11.2 GiB). For a single token the large products (qkv_gate,
   ssm_out, attention's qkv and output) and the head are cut by row groups: `mmp_*` (kernels/pair.h) writes each block's
   rows also into the other card's uncached mailbox and raises a flag a block (release, system scope); `pair_take` waits
