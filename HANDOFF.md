@@ -34,6 +34,10 @@ Leave `--dflash` out. One card is refused. `--shared-chunk` is 256 by default he
   found, follow-ups, the context limit and llama.cpp's answer (`ref60k.json`) were all right; speeds are in the README.
 - Tested on 2026-12-20: the same with `--parallel 2` and `--ctx 43008`, the most that fits with the draft layer, with prompts up to
   42,630 tokens. Facts, follow-ups, answers against those alone and both conversations at the limit were all right.
+- Tested on 2026-12-25 on four cards (`--gpus all`), all passed: `compare` with Qwen4 (`--paths-only --lengths 66`), without
+  drafts and with the draft layer of 2026-12-07; with Flash-Next (`--lengths 18`, `handoff/ref/flash_cmp.json`), without drafts
+  and with its draft layer, the same three short prompts parting from llama.cpp at its second choice as before; and
+  `ref60k.json` (`--mtp`, `--ctx 65536`): all 45 tokens llama.cpp's, read token by token and in chunks (34 min).
 
 ## Ideas from ruby-gfx900
 
