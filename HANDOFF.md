@@ -44,7 +44,7 @@ reading about 4.8 GB, one card after another, so more cards do not write faster.
 rows over both cards, each expert too, so each card reads half the weights of every token (bit for bit the one-card
 result), and exchanges the halves inside long-running kernels through flags in the other card's memory.
 
-- Measured here on 2026-12-25 (a HIP test in the session's scratch space, not kept): every card has peer access to every other
+- Measured here on 2026-12-25 with `handoff/tools/p2p.hip` (how to build it is at its top): every card has peer access to every other
   and all 16 GiB of its memory visible; copies run at about 8 GB/s each way; a flag passed back and forth between kernels on
   two cards takes 3.7 us a round trip through card memory, 4.1 through pinned host memory. The 25 us of the expert split's
   round trip is therefore mostly pulsar's own (launches, events, the waiting kernel), and a layer split over all four cards,
