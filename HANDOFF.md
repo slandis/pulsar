@@ -126,7 +126,7 @@ result), and exchanges the halves inside long-running kernels through flags in t
   tokens/s between runs. Left on a token: the split mixer products (37 us each), the hyper-connections' products, which
   both cards make whole (splitting them means splitting the 8192-wide residual), and the swaps (some 10 us a launch
   with events).
-- Two pairs, prompts on four stages (branch `pairs-read`, 2026-12-26): a prompt pass (16-token blocks) runs as on four
+- Two pairs, prompts on four stages (2026-12-26, on main): a prompt pass (16-token blocks) runs as on four
   cards, card 0 the first half of pair 0's layers, card 1 the second (`Card::forward`'s `half`; card 1 now has an
   inbox too), and chunks are sized for four stages again. `pair_dirty` keeps the tokens read so; before the next pass
   of both cards of a pair, and before a snapshot is saved, `sync_pairs` has each card send the other its half's
