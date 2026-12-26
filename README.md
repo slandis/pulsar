@@ -191,6 +191,18 @@ tokens, 8832 tokens of documents and code cost 1.7721 nats each, against 1.7707 
 0.0017; `pulsar score FILE` measures this). `pulsar verify` checks that no sum of the model can overflow.
 Loading takes about 14 s with them split, 8 s without.
 
+Four cards (a fourth WX 9100 since 2026-12-25, all four at 150 W; three of them in the same session for comparison, single
+runs). Reading, tokens/s (`pulsar bench`):
+
+| prompt tokens | 256 | 512 | 1024 | 2048 | 4096 | 16384 | 32768 |
+|---|---|---|---|---|---|---|---|
+| three cards | 1345 | 1669 | 1946 | 2239 | 2348 | 2504 | 2524 |
+| four cards | 1546 | 1950 | 2307 | 2765 | 2979 | 3321 | 3356 |
+
+Writing gains nothing, as a token passes through the cards in turn: without drafts 68.7 on three cards and 68.2 on four;
+with copying, DFlash 2 and the experts split 118 and 119 for new text, 173 and 168 for repeating text (`pulsar drafts`). A
+single token takes 14.6 ms on both, a window of 8 29.1 and 28.5 ms. Each card holds 3.6 to 3.9 GiB of the others' experts.
+
 ### Qwen3.8-Flash-Next
 
 UD-IQ4_XS, 3x WX 9100 at 170 W, draft layer Q4_K_M, context 65536: room for 308 to 328 of each layer's 512 experts. Writing,
@@ -233,6 +245,20 @@ Two cards have room for 200 to 210 of each layer's 512 experts, and the default 
 
 Reading is without the draft layer (`pulsar bench`), which takes places from the experts: with it, two cards read a prompt of
 8160 tokens of documents and code at 402, three at 923. Context 32768 costs two cards 1 to 2%.
+
+Four cards (all at 150 W, three of them in the same session for comparison, so not the 170 W figures above; context 65536,
+single runs): room for 425 to 466 of each layer's experts with the draft layer and 463 to 466 without, against 308 to 347 on
+three. In tokens/s:
+
+| | reading 512 | 1024 | 2048 | 8192 | 16000 | 32768 | writing, no drafts | draft layer and copying, new | repeating |
+|---|---|---|---|---|---|---|---|---|---|
+| three cards | 631 | 813 | 907 | 1057 | 1087 | 1091 | 32.4 | 48.0 | 62.5 |
+| four cards | 777 | 969 | 1113 | 1329 | 1402 | 1428 | 35.5 | 55.9 | 74.9 |
+
+Reading is without the draft layer (`pulsar bench`), writing up to 256 tokens a prompt (`pulsar drafts --mtp`, Q4_K_M). A
+window of 8 tokens takes 75.7 ms on four cards against 102.6 on three, a single token 27.6 against 28.5: with more of each
+layer's experts on the cards, fewer are copied in. The first load after a start of the machine took 143 s, the files not yet
+in the page cache.
 
 Long prompts on two cards, with `--ctx 65536` on the server, in tokens/s (single runs; writing is an answer of 45 tokens and a
 follow-up of 256):

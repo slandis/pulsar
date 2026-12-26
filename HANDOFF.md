@@ -1,28 +1,31 @@
 # Handoff: pulsar
 
-State on 2026-12-20, `main` at `d2edded`. The README has the design, options and all speeds; this has what it does not.
+State on 2026-12-25: `main` at `3cca703`, four-card figures on the branch `four-cards`. The README has the design, options and all speeds; this has what it does not.
 
 ## What it is
 
 An LLM inference engine and OpenAI-compatible server in Rust and HIP for AMD gfx900 cards. It was called `vega-moe` until
 `d2edded`. It runs Qwen4-35B-A3B (all in VRAM) and Qwen3.8-Flash-Next (experts in system RAM, cached on the cards).
-All work is merged into `main`; nothing has ever been pushed and there is no remote. The other branches are merged.
+Nothing has ever been pushed and there is no remote. pulsar stays AMD gfx900 only: NVIDIA work went to a separate project,
+`~/lumen`, cloned on 2026-12-22 from the branch `cuda` here (a CUDA backend beside HIP, never merged; keep or delete it).
 
 ## Machine
 
-- EPYC 7402P (4 NUMA nodes), 247 GiB RAM, 3x WX 9100 16 GB, capped at 170 W. At 200 W one card's temperature became critical.
-- HIP index: 0 = c3:00.0, 1 = 44:00.0, 2 = 03:00.0. Cargo is in `~/.cargo/bin`, which is not on PATH.
-- Models: `~/models/unsloth/Qwen4-35B-A3B/UD-Q4_K_XL`, `~/models/unsloth/Qwen3.8-Flash-Next-UD-IQ4_XS`; drafters in
-  `~/models/unsloth/Qwen3.8-Flash-Next-MTP`, `~/models/incoai/Qwen3.8-Flash-Next-DFlash2`, `~/models/gufo-org/Qwen4-35B-A3B-DFlash2`.
+- EPYC 7402P (4 NUMA nodes), 247 GiB RAM, 4x WX 9100 16 GB since 2026-12-25 (3 before), all at 150 W. They ran at 170 W
+  before; at 200 W one card's temperature became critical.
+- HIP index: 0 = c3:00.0, 1 = 83:00.0 (the fourth card), 2 = 43:00.0, 3 = 03:00.0. `--gpus 0,2,3` is the old three. Cargo is in
+  `~/.cargo/bin`, which is not on PATH.
+- Models: `~/models/unsloth/Qwen4-35B-A3B/UD-Q4_K_XL`, `~/models/unsloth/Qwen3.8-Flash-Next/UD-IQ4_XS`; drafters in
+  `~/models/unsloth/Qwen3.8-Flash-Next/MTP`, `~/models/incoai/Qwen3.8-Flash-Next-DFlash2`, `~/models/gufo-org/Qwen4-35B-A3B-DFlash2`.
 
 ## Settings for Flash-Next
 
-Three cards: `--gpus all --mtp FILE`, for several users `--parallel 4`. Two cards: `--gpus 0,2 --mtp FILE`, at most `--parallel 2`.
+Three or four cards: `--gpus all --mtp FILE`, for several users `--parallel 4` (not yet measured on four). Two cards: `--gpus 0,2 --mtp FILE`, at most `--parallel 2`.
 Leave `--dflash` out. One card is refused. `--shared-chunk` is 256 by default here, 128 for Qwen4.
 
 ## Open
 
-- Card 1 (44:00.0) hung twice at engine startup on 2026-12-19, before any output; the driver reset it. Cause unknown, not seen
+- Card 1 (then 44:00.0; the bus numbers have changed since) hung twice at engine startup on 2026-12-19, before any output; the driver reset it. Cause unknown, not seen
   since. If it happens again: stop using the card, record the engine's state before restarting anything.
 - Not tested: Flash-Next on two cards with DFlash 2.
 - Tested on 2026-12-19: Flash-Next on two cards with prompts up to 65,322 tokens and `--ctx 65536`, one request at a time. Facts
