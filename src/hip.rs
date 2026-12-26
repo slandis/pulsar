@@ -17,6 +17,9 @@ unsafe extern "C" {
     fn hipSetDeviceFlags(flags: c_uint) -> c_int;
     fn hipMemGetInfo(free: *mut usize, total: *mut usize) -> c_int;
     fn hipMalloc(p: *mut Ptr, n: usize) -> c_int;
+    fn hipExtMallocWithFlags(p: *mut Ptr, n: usize, flags: c_uint) -> c_int;
+    fn hipDeviceCanAccessPeer(can: *mut c_int, dev: c_int, peer: c_int) -> c_int;
+    fn hipDeviceEnablePeerAccess(peer: c_int, flags: c_uint) -> c_int;
     fn hipFree(p: Ptr) -> c_int;
     fn hipHostMalloc(p: *mut Ptr, n: usize, flags: c_uint) -> c_int;
     fn hipHostFree(p: Ptr) -> c_int;
@@ -30,6 +33,7 @@ unsafe extern "C" {
     fn hipEventRecord(ev: Ptr, st: Ptr) -> c_int;
     fn hipEventSynchronize(ev: Ptr) -> c_int;
     fn hipEventDestroy(ev: Ptr) -> c_int;
+    fn hipEventElapsedTime(ms: *mut f32, a: Ptr, b: Ptr) -> c_int;
     fn hipModuleLoadData(m: *mut Ptr, image: *const c_void) -> c_int;
     fn hipModuleGetFunction(f: *mut Ptr, m: Ptr, name: *const c_char) -> c_int;
     fn hipModuleLaunchKernel(
@@ -163,6 +167,11 @@ pub struct Gpu {
     side: Ptr,
     module: Ptr,
     funcs: RefCell<HashMap<String, usize>>,
+    /// with PULSAR_EVENTS: the launches since the last `sync`, between their events; and events to use again
+    timed: RefCell<Vec<(String, Ptr, Ptr)>>,
+    spare: RefCell<Vec<Ptr>>,
+    /// set with `tag`: added to the kernel's name in PULSAR_EVENTS' times
+    label: RefCell<&'static str>,
 }
 unsafe impl Send for Gpu {}
 
@@ -182,7 +191,7 @@ impl Gpu {
             ck(e, &format!("loading the gfx900 kernels on device {dev} ({name}); is it a gfx900 card?"))?;
             ck(hipStreamCreateWithFlags(&mut stream, 1), "hipStreamCreate")?; // 1: non-blocking
         }
-        Ok(Self { dev, name, bus, stream, side: null_mut(), module, funcs: Default::default() })
+        Ok(Self { dev, name, bus, stream, side: null_mut(), module, funcs: Default::default(), timed: Default::default(), spare: Default::default(), label: RefCell::new("") })
     }
     /// Makes this card current for the calling thread: before allocations and launches.
     pub fn bind(&self) -> Result<()> {
@@ -201,6 +210,31 @@ impl Gpu {
         let e = unsafe { hipMalloc(&mut p, bytes.max(64)) };
         ck(e, &format!("allocating {:.1} MiB on device {}", bytes as f64 / 1048576.0, self.dev))?;
         Ok(Buf { ptr: p as u64, bytes })
+    }
+    /// Memory that no cache of this card holds, for flags and values other cards write into it (`peers`).
+    pub fn alloc_uncached(&self, bytes: usize) -> Result<Buf> {
+        self.bind()?;
+        let mut p = null_mut();
+        let e = unsafe { hipExtMallocWithFlags(&mut p, bytes.max(64), 3) }; // 3: hipDeviceMallocUncached
+        ck(e, &format!("allocating {:.1} MiB of uncached memory on device {}", bytes as f64 / 1048576.0, self.dev))?;
+        Ok(Buf { ptr: p as u64, bytes })
+    }
+    /// Lets this card's kernels reach the memory of every card in `all`; false if one cannot.
+    pub fn peers(&self, all: &[&Gpu]) -> Result<bool> {
+        self.bind()?;
+        for o in all.iter().filter(|o| o.dev != self.dev) {
+            let mut can = 0;
+            ck(unsafe { hipDeviceCanAccessPeer(&mut can, self.dev as c_int, o.dev as c_int) }, "hipDeviceCanAccessPeer")?;
+            if can == 0 {
+                return Ok(false);
+            }
+            let e = unsafe { hipDeviceEnablePeerAccess(o.dev as c_int, 0) };
+            if e != 0 && e != 704 {
+                // 704: hipErrorPeerAccessAlreadyEnabled
+                ck(e, "hipDeviceEnablePeerAccess")?;
+            }
+        }
+        Ok(true)
     }
     pub fn zeros(&self, bytes: usize) -> Result<Buf> {
         let b = self.alloc(bytes)?;
@@ -285,7 +319,32 @@ impl Gpu {
         ck(unsafe { hipStreamWaitEvent(self.stream, e.0, 0) }, "hipStreamWaitEvent")
     }
     pub fn sync(&self) -> Result<()> {
-        ck(unsafe { hipStreamSynchronize(self.stream) }, "hipStreamSynchronize")
+        ck(unsafe { hipStreamSynchronize(self.stream) }, "hipStreamSynchronize")?;
+        if let Some(t) = &*EVENTS {
+            let mut t = t.lock().unwrap();
+            let mut spare = self.spare.borrow_mut();
+            for (name, a, b) in self.timed.borrow_mut().drain(..) {
+                let mut ms = 0f32;
+                ck(unsafe { hipEventElapsedTime(&mut ms, a, b) }, "hipEventElapsedTime")?;
+                let x = t.entry(format!("{name}\t{}", self.dev)).or_default();
+                *x = (x.0 + ms as f64 * 1e-3, x.1 + 1);
+                spare.extend([a, b]);
+            }
+        }
+        Ok(())
+    }
+    /// Names what the following launches are for, in PULSAR_EVENTS' times; "" for nothing.
+    pub fn tag(&self, t: &'static str) {
+        *self.label.borrow_mut() = t;
+    }
+    /// A timing event for PULSAR_EVENTS.
+    fn timer(&self) -> Result<Ptr> {
+        if let Some(e) = self.spare.borrow_mut().pop() {
+            return Ok(e);
+        }
+        let mut e = null_mut();
+        ck(unsafe { hipEventCreateWithFlags(&mut e, 0) }, "hipEventCreate")?;
+        Ok(e)
     }
     fn func(&self, name: &str) -> Result<Ptr> {
         if let Some(f) = self.funcs.borrow().get(name) {
@@ -312,6 +371,13 @@ impl Gpu {
             *p = a as *mut u64 as Ptr;
         }
         let t0 = PROFILE.as_ref().map(|_| Instant::now());
+        let ev = if EVENTS.is_some() && stream == self.stream {
+            let (a, b) = (self.timer()?, self.timer()?);
+            ck(unsafe { hipEventRecord(a, stream) }, "hipEventRecord")?;
+            Some((a, b))
+        } else {
+            None
+        };
         let e = unsafe {
             hipModuleLaunchKernel(
                 f, grid.0 as c_uint, grid.1 as c_uint, 1, block as c_uint, 1, 1, 0, stream,
@@ -320,6 +386,10 @@ impl Gpu {
         };
         if e != 0 {
             ck(e, &format!("launching {name}"))?;
+        }
+        if let Some((a, b)) = ev {
+            ck(unsafe { hipEventRecord(b, stream) }, "hipEventRecord")?;
+            self.timed.borrow_mut().push((format!("{name}{}", self.label.borrow()), a, b));
         }
         if let (Some(p), Some(t0)) = (&*PROFILE, t0) {
             ck(unsafe { hipStreamSynchronize(stream) }, "hipStreamSynchronize")?;
@@ -339,16 +409,48 @@ impl Drop for Gpu {
             }
             hipStreamSynchronize(self.stream);
             hipStreamDestroy(self.stream);
+            for e in self.spare.get_mut().drain(..).chain(self.timed.get_mut().drain(..).flat_map(|(_, a, b)| [a, b])) {
+                hipEventDestroy(e);
+            }
         }
     }
 }
 
+/// With PULSAR_EVENTS set every launch on a card's main stream is timed between two events, by kernel name and card, read
+/// at each `sync`: nothing waits, so kernels that wait for other cards inside (kernels/rows.h) can be timed; the events cost
+/// some time of their own.
+static EVENTS: LazyLock<Option<Mutex<Times>>> = LazyLock::new(|| std::env::var_os("PULSAR_EVENTS").map(|_| Mutex::default()));
 /// With PULSAR_PROFILE set every launch is waited for and its time kept by kernel name. Slows everything down.
 static PROFILE: LazyLock<Option<Mutex<Times>>> = LazyLock::new(|| std::env::var_os("PULSAR_PROFILE").map(|_| Mutex::default()));
 type Times = HashMap<String, (f64, usize)>;
 
 /// Prints and clears the profile so far, less what launching and waiting cost by themselves (the "nothing" kernel); `per` divides the times (say, the number of tokens).
 pub fn report(gpu: &Gpu, what: &str, per: usize) {
+    if let Some(t) = &*EVENTS {
+        // by kernel: all cards' time, then each card's
+        let mut by: HashMap<String, (f64, usize, [f64; 8])> = HashMap::new();
+        let mut cards = [0f64; 8];
+        for (k, (s, n)) in std::mem::take(&mut *t.lock().unwrap()) {
+            let (name, dev) = k.split_once('\t').unwrap();
+            let dev: usize = dev.parse().unwrap_or(0).min(7);
+            let x = by.entry(name.to_string()).or_default();
+            x.0 += s;
+            x.1 += n;
+            x.2[dev] += s;
+            cards[dev] += s;
+        }
+        let mut v: Vec<_> = by.into_iter().collect();
+        v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+        let us = |s: f64| s / per as f64 * 1e6;
+        let all: f64 = cards.iter().sum();
+        let on: Vec<String> = cards.iter().enumerate().filter(|c| *c.1 > 0.0).map(|(d, s)| format!("card {d} {:.0}", us(*s))).collect();
+        println!("{what}: {:.1} us in kernels, timed with events ({})", us(all), on.join(", "));
+        for (k, (s, n, per_card)) in v {
+            let c: Vec<String> = per_card.iter().enumerate().filter(|c| *c.1 > 0.0).map(|(d, s)| format!("{d}:{:.0}", us(*s))).collect();
+            println!("    {k:<18} {:>9.1} us {:>5.1} %  {:>7} launches of {:>7.1} us   {}", us(s), s / all * 100.0, n, s / n as f64 * 1e6, c.join(" "));
+        }
+        return;
+    }
     let Some(p) = &*PROFILE else { return };
     for _ in 0..200 {
         let _ = gpu.bind().and_then(|_| gpu.launch_raw("nothing", (1, 1), 64, &mut []));

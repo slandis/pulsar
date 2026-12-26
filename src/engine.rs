@@ -7,7 +7,7 @@ use crate::engram::Tables;
 use crate::gguf::Gguf;
 use crate::hip::{Arg, Buf, Event, Gpu, Pinned};
 use crate::launch;
-use crate::model::{self, Attn, Config, Gdn, Hc, Home, Layer, Loaded, Mat, Mixer, Moe, Ple, Share, geo};
+use crate::model::{self, Attn, Config, Gdn, Hc, Home, Layer, Loaded, Mat, Mixer, Moe, Ple, Rows, Share, geo};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -170,11 +170,71 @@ struct Exchange {
 const BOX: usize = 1024 + WINDOW * 2048;
 const FLAG: usize = 1024;
 
-/// All cards at work on the experts of one card's layers.
+/// What the cards share when every one of them runs its rows of every expert for a single token (kernels/rows.h).
+struct Crew {
+    /// each card's mailbox
+    boxes: [u64; 4],
+    bad: Pinned<i32>,
+    seq: Cell<i32>,
+}
+
+/// A card's mailbox, and where it runs its rows of another card's layer.
+struct RowMem {
+    mb: Buf,
+    /// the mailboxes of all cards
+    bx: Buf,
+    sel: Buf,
+    ws: Buf,
+}
+impl RowMem {
+    fn new(g: &Gpu) -> Result<Self> {
+        let z = geo();
+        let picks = z.topk + 1;
+        // kernels/rows.h: MB_WORDS
+        let mb = g.alloc_uncached((2 * z.n + 128 + picks * z.ff + 4 + 4 * picks * z.ff / 128 + 4 * z.n / 64 + 64) * F)?;
+        g.zero(&mb)?;
+        Ok(Self { mb, bx: g.alloc(4 * 8)?, sel: g.alloc(64 * F)?, ws: g.alloc(64 * F)? })
+    }
+}
+
+/// A card of a pair (`--pairs`): its mailbox, which the other card writes into, and where to write into the other's
+/// (kernels/pair.h).
+struct PairMem {
+    /// 0 or 1: which half of a product's row groups this card makes
+    k: usize,
+    mb: Buf,
+    far: u64,
+    /// values a half of the mailbox
+    r: usize,
+    seq: Cell<i32>,
+    bad: u64,
+    /// a window's picks with the other card's struck
+    sel: Buf,
+}
+impl PairMem {
+    /// The next exchange's count, and where its values and flags lie in a mailbox at a given address.
+    fn next(&self) -> (i32, impl Fn(u64) -> u64, impl Fn(u64) -> u64) {
+        let seq = self.seq.get().wrapping_add(1);
+        self.seq.set(seq);
+        let (s, r) = ((seq & 1) as usize, self.r);
+        (seq, move |b: u64| b + (s * r * F) as u64, move |b: u64| b + ((2 * r + s * r / 64) * F) as u64)
+    }
+    fn new(g: &Gpu, k: usize, r: usize, bad: u64) -> Result<Self> {
+        let mb = g.alloc_uncached(2 * (r + r / 64) * F)?;
+        g.zero(&mb)?;
+        let sel = g.alloc(WINDOW * geo().topk * F)?;
+        Ok(Self { k, mb, far: 0, r, seq: Cell::new(0), bad, sel })
+    }
+}
+
+/// All cards at work on the experts of one card's layers: with `x` a window's, with `crew` a single token's.
 struct Team<'a> {
-    x: &'a Exchange,
+    x: Option<&'a Exchange>,
+    crew: Option<&'a Crew>,
     cards: usize,
     home: usize,
+    /// the home card's own rows, with `crew`
+    me: Option<&'a Card>,
     others: Vec<(usize, &'a Card)>,
 }
 
@@ -233,6 +293,10 @@ struct Card {
     dflash: Option<Dflash>,
     /// by layer: this card's experts of other cards' layers
     shares: Vec<Option<Share>>,
+    /// by layer, all of them: this card's rows of the experts, and where it runs them (`Crew`)
+    rows: Vec<Rows>,
+    rmem: Option<RowMem>,
+    pair: Option<PairMem>,
     tap: RefCell<Option<Vec<MoeTap>>>,
 }
 
@@ -343,6 +407,10 @@ pub struct Engine {
     /// windows of at least this many tokens run their experts on all cards
     pub split_from: usize,
     exchange: Option<Exchange>,
+    crew: Option<Crew>,
+    /// the cards are two pairs: [0, 1] and [2, 3], each handing on to its like in the next pair
+    pairs: bool,
+    pair_bad: Pinned<i32>,
     tables: Tables,
     /// the tokens the caches hold
     tokens: Vec<i32>,
@@ -381,6 +449,10 @@ pub struct Options {
     pub block_from: f32,
     /// 0: the experts stay with their layers
     pub split_from: usize,
+    /// single tokens run every layer's experts on all cards, each card a quarter of their rows (kernels/rows.h)
+    pub rows: bool,
+    /// four cards in two pairs (`PairMem`)
+    pub pairs: bool,
 }
 
 /// What `Engine::step` should bring back.
@@ -417,7 +489,7 @@ impl Engine {
         // the table and the weights load side by side
         let (tables, loaded) = std::thread::scope(|s| {
             let t = s.spawn(|| Tables::load(g, &cfg, opt.engram_in_ram));
-            let l = model::load(g, &cfg, gpus, (opt.drafts > 0 && cfg.mtp).then_some(mg.unwrap_or(g)), df, opt.split_from > 0, opt.parallel);
+            let l = model::load(g, &cfg, gpus, (opt.drafts > 0 && cfg.mtp).then_some(mg.unwrap_or(g)), df, opt.split_from > 0, opt.rows, opt.pairs, opt.parallel);
             (t.join().expect("the engram loader panicked"), l)
         });
         let (tables, loaded) = (tables?, loaded?);
@@ -428,7 +500,40 @@ impl Engine {
         } else {
             None
         };
-        let mut cards = loaded.into_iter().enumerate().map(|(i, l)| Card::new(l, &cfg, i == 0, max_ctx, opt.chunk, opt.parallel, &tables)).collect::<Result<Vec<_>>>()?;
+        let crew = if loaded.iter().all(|l| !l.rows.is_empty()) {
+            let all: Vec<&Gpu> = loaded.iter().map(|l| &l.gpu).collect();
+            for g in &all {
+                ensure!(g.peers(&all)?, "card {} cannot reach the others' memory, which splitting the experts' rows needs", g.dev);
+            }
+            Some(Crew { boxes: [0; 4], bad: Pinned::new(1)?, seq: Cell::new(0) })
+        } else {
+            None
+        };
+        let mut cards = loaded.into_iter().enumerate().map(|(i, l)| Card::new(l, &cfg, i == 0 || (opt.pairs && i == 1), max_ctx, opt.chunk, opt.parallel, &tables)).collect::<Result<Vec<_>>>()?;
+        let pair_bad = Pinned::new(1)?;
+        if opt.pairs {
+            let r = cfg.vocab.next_multiple_of(64).max(1 << 14);
+            for (i, c) in cards.iter_mut().enumerate() {
+                c.pair = Some(PairMem::new(&c.gpu, i % 2, r, pair_bad.as_ptr() as u64)?);
+            }
+            for i in (0..4).step_by(2) {
+                let (a, b) = (&cards[i].gpu, &cards[i + 1].gpu);
+                ensure!(a.peers(&[b])? && b.peers(&[a])?, "cards {} and {} cannot reach each other's memory, which --pairs needs", a.dev, b.dev);
+                let (ma, mb) = (cards[i].pair.as_ref().unwrap().mb.ptr, cards[i + 1].pair.as_ref().unwrap().mb.ptr);
+                cards[i].pair.as_mut().unwrap().far = mb;
+                cards[i + 1].pair.as_mut().unwrap().far = ma;
+            }
+        }
+        let mut crew = crew;
+        if let Some(w) = &mut crew {
+            for (b, c) in w.boxes.iter_mut().zip(&cards) {
+                *b = c.rmem.as_ref().unwrap().mb.ptr;
+            }
+            for c in &cards {
+                c.gpu.put(c.rmem.as_ref().unwrap().bx.ptr, &w.boxes)?;
+                c.gpu.sync()?;
+            }
+        }
         for c in &mut cards {
             c.gpu.loaded(opt.low_cpu)?;
             if geo().flash {
@@ -436,7 +541,7 @@ impl Engine {
             }
         }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(opt.threads).thread_name(|i| format!("input {i}")).build()?;
-        let mut e = Engine { cfg, pool, max_ctx, chunk: opt.chunk, drafts: opt.drafts, draft_min: opt.draft_min, draft_gain: opt.draft_gain, lookup: opt.lookup, block_from: opt.block_from, tap_from: 0, split_from: opt.split_from, exchange, cards, tables, tokens: vec![], flip: 0, tail: Tail::default(), seq: 0, slot: 0, parked: vec![], flight: None, used: vec![0; opt.parallel], alone: true, snaps: vec![], clock: 0 };
+        let mut e = Engine { cfg, pool, max_ctx, chunk: opt.chunk, drafts: opt.drafts, draft_min: opt.draft_min, draft_gain: opt.draft_gain, lookup: opt.lookup, block_from: opt.block_from, tap_from: 0, split_from: opt.split_from, exchange, crew, pairs: opt.pairs, pair_bad, cards, tables, tokens: vec![], flip: 0, tail: Tail::default(), seq: 0, slot: 0, parked: vec![], flight: None, used: vec![0; opt.parallel], alone: true, snaps: vec![], clock: 0 };
         for slot in 1..opt.parallel {
             let parts = e.cards.iter().map(|c| c.part(&e.cfg, max_ctx)).collect::<Result<_>>()?;
             e.parked.push(Parked { slot, parts, tokens: vec![], tap_from: 0, flip: 0, tail: Tail::default(), flight: None });
@@ -515,6 +620,10 @@ impl Engine {
         if let Some(x) = &mut self.exchange {
             x.bad[0] = 0;
         }
+        if let Some(w) = &mut self.crew {
+            w.bad[0] = 0;
+        }
+        self.pair_bad[0] = 0;
         self.flight = None;
         self.tokens.clear();
         self.tap_from = 0;
@@ -593,7 +702,7 @@ impl Engine {
     /// The chunk a prompt of n tokens is read in. Larger ones cost less a token, but the last card idles while the first
     /// chunk is on its way to it, and the first card while the last chunk is: the best size grows with the root of n.
     pub fn chunk_for(&self, n: usize) -> usize {
-        let waits = self.cards.len() - 1;
+        let waits = self.cards.len() / self.last() - 1; // stages of the pipeline after the first
         if waits == 0 {
             return self.chunk;
         }
@@ -636,7 +745,7 @@ impl Engine {
             n => width(n),
         };
         let f = self.enter(toks, tb, want)?;
-        self.through(&f, 0..self.cards.len() - 1, false)?;
+        self.through(&f, 0..self.cards.len() - self.last(), false)?;
         self.flight = Some(f);
         Ok(())
     }
@@ -644,7 +753,7 @@ impl Engine {
     pub fn approach(&mut self) -> Result<()> {
         if let Some(f) = self.flight.filter(|f| !f.landing) {
             let n = self.cards.len();
-            self.through(&f, n - 1..n, false)?;
+            self.through(&f, n - self.last()..n, false)?;
             self.flight = Some(Flight { landing: true, ..f });
         }
         Ok(())
@@ -744,7 +853,7 @@ impl Engine {
         loop {
             let (t, tb) = (toks.len(), if toks.len() == 1 { 1 } else { width(toks.len()) });
             m.put(&c.gpu, &self.pool, t, |i, o| self.tables.embed(toks[i], o))?;
-            let p = Pass { g: &c.gpu, sc: &c.sc, t, tb, tbs: 1, pos };
+            let p = Pass { g: &c.gpu, sc: &c.sc, t, tb, tbs: 1, pos, pair: None };
             p.mtp_in(m, from)?;
             p.layer(&m.w.layer, &m.cache, 2, None, 0, Tail::default(), None, None)?;
             p.combine(&m.w.hc, 1)?;
@@ -780,7 +889,7 @@ impl Engine {
         let c = self.cards.last_mut().unwrap();
         let (Some(d), Some((h, _))) = (&mut c.dflash, &c.head) else { return Ok(false) };
         c.gpu.bind()?;
-        let p = Pass { g: &c.gpu, sc: &c.sc, t: dflash::BLOCK, tb: dflash::BLOCK, tbs: 1, pos };
+        let p = Pass { g: &c.gpu, sc: &c.sc, t: dflash::BLOCK, tb: dflash::BLOCK, tbs: 1, pos, pair: None };
         d.block(&p, &h.out, DRAFT_GROUPS.min(h.out.groups), |e| self.tables.embed(next, e))
     }
     /// After `block`: up to `max` drafts after `next`, each with the chance the drafter gives it.
@@ -870,13 +979,22 @@ impl Engine {
         &self.cards[0].gpu
     }
     pub fn sync(&self) -> Result<()> {
-        self.cards.iter().try_for_each(|c| c.gpu.sync())
+        self.cards.iter().try_for_each(|c| c.gpu.sync())?;
+        if let Some(w) = &self.crew {
+            ensure!(unsafe { std::ptr::read_volatile(&w.bad[0]) } == 0, "a card did not answer another with the experts' rows");
+        }
+        ensure!(unsafe { std::ptr::read_volatile(&self.pair_bad[0]) } == 0, "a card of a pair did not answer the other");
+        Ok(())
     }
 
     fn run(&mut self, toks: &[i32], tb: usize, want: Want) -> Result<()> {
         ensure!(self.flight.is_none(), "a pass is still under way");
         let f = self.enter(toks, tb, want)?;
         self.through(&f, 0..self.cards.len(), self.alone)
+    }
+    /// How many cards run the last layers.
+    fn last(&self) -> usize {
+        if self.pairs { 2 } else { 1 }
     }
     /// Takes the tokens in; `through` then runs them.
     fn enter(&mut self, toks: &[i32], tb: usize, want: Want) -> Result<Flight> {
@@ -895,67 +1013,100 @@ impl Engine {
         self.tail = if tb == 4 || tb == 8 { Tail { pending: t, off: t, skip: 0, window: t, width: tb } } else { Tail::default() };
         Ok(f)
     }
-    /// Hands the pass's work on some of the cards to them. `split`: windows may use all cards for their experts.
+    /// Hands the pass's work on some of the cards to them. `split`: windows may use all cards for their experts. With
+    /// `pairs` the two cards of a pair take their layers together.
     fn through(&mut self, f: &Flight, on: std::ops::Range<usize>, split: bool) -> Result<()> {
-        let Flight { t, tb, pos, want, inbox: slot, feed, flip, tail, tapped, .. } = *f;
-        let bytes = t.next_multiple_of(tb) * geo().d * F;
-        for i in on {
-            let (before, rest) = self.cards.split_at_mut(i);
-            let (c, next) = rest.split_first_mut().unwrap();
-            c.gpu.bind()?;
-            let mode = if let Some(p) = &mut c.ple {
-                p.fed[feed].wait()?; // this slot's last chunk has left host memory
-                self.tables.fill(&self.pool, &self.tokens, pos, t, &mut p.host_embd[feed], &mut p.host_ple[feed]);
-                c.gpu.send(p.embd.ptr, &p.host_embd[feed][..t * geo().n])?;
-                c.gpu.send(p.ple.ptr, &p.host_ple[feed][..t * geo().n])?;
-                c.gpu.record(&p.fed[feed])?;
-                launch!(c.gpu, &format!("to_tb_{tb}"), (geo().n / 64, t.div_ceil(tb)), 64; &p.embd, &c.sc.y, geo().n, t)?;
-                0
+        let Flight { t, tb, pos, want, flip, tail, tapped, .. } = *f;
+        let stride = self.last();
+        let mut i = on.start;
+        while i < on.end {
+            let group = i..(i + stride).min(on.end);
+            ensure!(group.len() == stride, "the cards of a pair run together");
+            let mut mode = 0;
+            for j in group.clone() {
+                mode = self.take_in(f, j, stride)?;
+            }
+            let cards = &self.cards;
+            if stride == 2 {
+                cards[i].forward(Some(&cards[i + 1]), t, tb, pos, mode, flip, tail, want, tapped, None)?;
             } else {
-                let b = c.inbox.as_ref().unwrap();
-                c.gpu.after(&before[i - 1].sent[slot])?;
-                c.gpu.copy(c.sc.res.ptr, b.buf[slot].as_ptr() as u64, bytes)?;
-                if let (true, Some(f), Some(m)) = (tapped, &b.feat, &c.taps) {
-                    c.gpu.copy(m.feat.ptr, f[slot].as_ptr() as u64, bytes / model::HC)?;
-                }
-                c.gpu.record(&b.taken[slot])?;
-                2
-            };
-            let team = match &self.exchange {
-                Some(x) if split && (tb == 4 || tb == 8) && t >= self.split_from => {
-                    let others = before.iter().enumerate().chain(next.iter().enumerate().map(|(k, c)| (i + 1 + k, c))).collect();
-                    Some(Team { x, cards: i + 1 + next.len(), home: i, others })
-                }
-                _ => None,
-            };
-            c.forward(t, tb, pos, mode, flip, tail, want, tapped, team.as_ref())?;
-            if let (true, Some(m)) = (tapped, &c.taps) {
-                let p = Pass { g: &c.gpu, sc: &c.sc, t, tb, tbs: t.div_ceil(tb), pos };
-                p.tap_sum(m)?;
-                if let Some(d) = &mut c.dflash {
-                    d.take(&p, &m.feat)?;
-                }
+                let c = &cards[i];
+                let others = || cards.iter().enumerate().filter(|(k, _)| *k != i).collect();
+                let n = cards.len();
+                let team = match (&self.exchange, &self.crew) {
+                    (Some(x), _) if split && (tb == 4 || tb == 8) && t >= self.split_from => Some(Team { x: Some(x), crew: None, cards: n, home: i, me: None, others: others() }),
+                    (_, Some(w)) if split && tb == 1 => Some(Team { x: None, crew: Some(w), cards: n, home: i, me: Some(c), others: others() }),
+                    _ => None,
+                };
+                c.forward(None, t, tb, pos, mode, flip, tail, want, tapped, team.as_ref())?;
             }
-            if (tb == 1 || tb == 16) && let Some(m) = &mut c.mtp {
-                // its cache follows the model's, except where `draft` has been already
-                let p = Pass { g: &c.gpu, sc: &c.sc, t, tb, tbs: t.div_ceil(tb), pos };
-                if m.upto < pos + t {
-                    m.put(&c.gpu, &self.pool, t, |i, o| self.tables.embed(self.tokens[pos + i], o))?;
-                    p.mtp_read(m)?;
-                    m.upto = pos + t;
-                } else {
-                    p.mtp_last(m)?;
-                }
+            for j in group {
+                self.hand_on(f, j, stride)?;
             }
-            if let Some(n) = next.first() {
-                let b = n.inbox.as_ref().unwrap();
-                c.gpu.after(&b.taken[slot])?; // the next card has taken this slot's last chunk
-                c.gpu.copy(b.buf[slot].as_ptr() as u64, c.sc.res.ptr, bytes)?;
-                if let (true, Some(f), Some(m)) = (tapped, &b.feat, &c.taps) {
-                    c.gpu.copy(f[slot].as_ptr() as u64, m.feat.ptr, bytes / model::HC)?;
-                }
-                c.gpu.record(&c.sent[slot])?;
+            i += stride;
+        }
+        Ok(())
+    }
+    /// Card i takes the pass's input: the tokens' embeddings on a first card, the residual from card i - stride on the
+    /// others. Returns the mode its first layer runs in.
+    fn take_in(&mut self, f: &Flight, i: usize, stride: usize) -> Result<i32> {
+        let Flight { t, tb, pos, inbox: slot, feed, tapped, .. } = *f;
+        let bytes = t.next_multiple_of(tb) * geo().d * F;
+        let (before, rest) = self.cards.split_at_mut(i);
+        let c = &mut rest[0];
+        c.gpu.bind()?;
+        Ok(if let Some(p) = &mut c.ple {
+            p.fed[feed].wait()?; // this slot's last chunk has left host memory
+            self.tables.fill(&self.pool, &self.tokens, pos, t, &mut p.host_embd[feed], &mut p.host_ple[feed]);
+            c.gpu.send(p.embd.ptr, &p.host_embd[feed][..t * geo().n])?;
+            c.gpu.send(p.ple.ptr, &p.host_ple[feed][..t * geo().n])?;
+            c.gpu.record(&p.fed[feed])?;
+            launch!(c.gpu, &format!("to_tb_{tb}"), (geo().n / 64, t.div_ceil(tb)), 64; &p.embd, &c.sc.y, geo().n, t)?;
+            0
+        } else {
+            let b = c.inbox.as_ref().unwrap();
+            c.gpu.after(&before[i - stride].sent[slot])?;
+            c.gpu.copy(c.sc.res.ptr, b.buf[slot].as_ptr() as u64, bytes)?;
+            if let (true, Some(f), Some(m)) = (tapped, &b.feat, &c.taps) {
+                c.gpu.copy(m.feat.ptr, f[slot].as_ptr() as u64, bytes / model::HC)?;
             }
+            c.gpu.record(&b.taken[slot])?;
+            2
+        })
+    }
+    /// After card i's layers: the drafters' parts, and the residual to card i + stride.
+    fn hand_on(&mut self, f: &Flight, i: usize, stride: usize) -> Result<()> {
+        let Flight { t, tb, pos, inbox: slot, tapped, .. } = *f;
+        let bytes = t.next_multiple_of(tb) * geo().d * F;
+        let (head, rest) = self.cards.split_at_mut(i + 1);
+        let c = &mut head[i];
+        c.gpu.bind()?;
+        if let (true, Some(m)) = (tapped, &c.taps) {
+            let p = Pass { g: &c.gpu, sc: &c.sc, t, tb, tbs: t.div_ceil(tb), pos, pair: None };
+            p.tap_sum(m)?;
+            if let Some(d) = &mut c.dflash {
+                d.take(&p, &m.feat)?;
+            }
+        }
+        if (tb == 1 || tb == 16) && let Some(m) = &mut c.mtp {
+            // its cache follows the model's, except where `draft` has been already
+            let p = Pass { g: &c.gpu, sc: &c.sc, t, tb, tbs: t.div_ceil(tb), pos, pair: None };
+            if m.upto < pos + t {
+                m.put(&c.gpu, &self.pool, t, |i, o| self.tables.embed(self.tokens[pos + i], o))?;
+                p.mtp_read(m)?;
+                m.upto = pos + t;
+            } else {
+                p.mtp_last(m)?;
+            }
+        }
+        if let Some(n) = rest.get(stride - 1) {
+            let b = n.inbox.as_ref().unwrap();
+            c.gpu.after(&b.taken[slot])?; // the next card has taken this slot's last chunk
+            c.gpu.copy(b.buf[slot].as_ptr() as u64, c.sc.res.ptr, bytes)?;
+            if let (true, Some(f), Some(m)) = (tapped, &b.feat, &c.taps) {
+                c.gpu.copy(f[slot].as_ptr() as u64, m.feat.ptr, bytes / model::HC)?;
+            }
+            c.gpu.record(&c.sent[slot])?;
         }
         Ok(())
     }
@@ -1087,7 +1238,8 @@ impl Engine {
 
 impl Card {
     fn new(l: Loaded, cfg: &Config, first: bool, ctx: usize, chunk: usize, parallel: usize, tables: &Tables) -> Result<Self> {
-        let Loaded { gpu, layers, head, mtp, taps, dflash, shares } = l;
+        let Loaded { gpu, layers, head, mtp, taps, dflash, shares, rows } = l;
+        let rmem = if rows.is_empty() { None } else { Some(RowMem::new(&gpu)?) };
         let g = &gpu;
         let f = |per_token: usize| g.alloc(chunk * per_token * F);
         let caches = layers.iter().map(|l| Cache::new(g, cfg.attn[l.index], ctx)).collect::<Result<Vec<_>>>()?;
@@ -1197,7 +1349,7 @@ impl Card {
             }
             None => None,
         };
-        Ok(Card { gpu, layers, caches, sc, ple, inbox, sent, head, mtp, taps, dflash, shares, tap: RefCell::new(None) })
+        Ok(Card { gpu, layers, caches, sc, ple, inbox, sent, head, mtp, taps, dflash, shares, rows, rmem, pair: None, tap: RefCell::new(None) })
     }
     /// Gives what is left of the card's memory to the experts with a home in system RAM, every layer as many slots, and fills them.
     fn open_slots(&mut self) -> Result<()> {
@@ -1223,7 +1375,7 @@ impl Card {
             books[4..][..z.experts].fill(-1); // no expert has a slot,
             books[4 + 3 * z.experts..][..z.experts].fill(-1); // no slot an expert
             h.books = g.upload(&books)?;
-            let p = Pass { g, sc: &self.sc, t: warm / z.topk, tb: 1, tbs: 1, pos: 0 };
+            let p = Pass { g, sc: &self.sc, t: warm / z.topk, tb: 1, tbs: 1, pos: 0, pair: None };
             p.fetch(w)?;
         }
         eprintln!("card {}: room for {slots} of each layer's {} experts", g.dev, z.experts);
@@ -1258,17 +1410,43 @@ impl Card {
 
     /// This card's layers over T tokens. `mode`: how the residual starts (0: from the embeddings in `y`, 2: it is there).
     #[allow(clippy::too_many_arguments)]
-    fn forward(&self, t: usize, tb: usize, pos: usize, mut mode: i32, flip: usize, tail: Tail, want: Want, tapped: bool, team: Option<&Team>) -> Result<()> {
+    /// `twin`: the other card of this card's pair, which runs the same layers a layer behind, so that neither waits long for
+    /// the other's half of a product.
+    fn forward(&self, twin: Option<&Card>, t: usize, tb: usize, pos: usize, mut mode: i32, flip: usize, tail: Tail, want: Want, tapped: bool, team: Option<&Team>) -> Result<()> {
         let taps = self.taps.as_ref().filter(|_| tapped);
-        let p = Pass { g: &self.gpu, sc: &self.sc, t, tb, tbs: t.div_ceil(tb), pos };
-        for (l, cache) in self.layers.iter().zip(&self.caches) {
+        // single tokens and windows are split, not prompts
+        fn pass(c: &Card, t: usize, tb: usize, pos: usize, split: bool) -> Pass<'_> {
+            Pass { g: &c.gpu, sc: &c.sc, t, tb, tbs: t.div_ceil(tb), pos, pair: c.pair.as_ref().filter(|_| split) }
+        }
+        let split = twin.is_some() && tb <= 8 && t <= tb;
+        let (p, q) = (pass(self, t, tb, pos, split), twin.map(|c| pass(c, t, tb, pos, split)));
+        for (j, (l, cache)) in self.layers.iter().zip(&self.caches).enumerate() {
             let tap = taps.and_then(|m| Some((m, m.w.layers.iter().position(|i| *i == l.index)?)));
+            if twin.is_some() {
+                self.gpu.bind()?;
+            }
             p.layer(l, cache, mode, self.ple.as_ref(), flip, tail, tap, team)?;
+            if let (Some(c), Some(q)) = (twin, &q) {
+                c.gpu.bind()?;
+                q.layer(&c.layers[j], &c.caches[j], mode, c.ple.as_ref(), flip, tail, None, None)?;
+            }
             mode = 1;
             if let Some(tap) = self.tap.borrow_mut().as_mut() {
+                self.gpu.bind()?;
                 p.record_moe(l.index, &l.moe, tap)?;
             }
         }
+        if let (Some(c), Some(q)) = (twin, &q) {
+            self.gpu.bind()?;
+            self.finish(&p, mode, want)?;
+            c.gpu.bind()?;
+            return c.finish(q, mode, want);
+        }
+        self.finish(&p, mode, want)
+    }
+    /// After the layers: the residual on to the next card, or the logits.
+    fn finish(&self, p: &Pass, mode: i32, want: Want) -> Result<()> {
+        let (t, tb) = (p.t, p.tb);
         let Some((h, o)) = &self.head else {
             // the residual goes to the next card; which norm the launch applies to its by-product does not matter
             return p.combine(&self.layers[0].hc_mix, mode);
@@ -1280,7 +1458,8 @@ impl Card {
         ensure!(tb != 16, "logits come from single tokens and windows");
         p.combine(&h.hc, mode)?;
         p.hc(&h.hc)?;
-        p.mm(&h.out, 1, self.sc.mixed.ptr, o.logits.ptr)?;
+        // a window's head is made whole on both cards: half its logits would take longer to pass than to make
+        if tb == 1 { p.mm_split(&h.out, self.sc.mixed.ptr, o.logits.ptr)? } else { p.mm(&h.out, 1, self.sc.mixed.ptr, o.logits.ptr)? }
         let n = h.out.groups * 64;
         p.argmax(&o.logits, n, -1, &o.best)?;
         // Pinned memory has a fixed address; the copies land before `sync` returns
@@ -1334,6 +1513,8 @@ pub struct Pass<'a> {
     pub tb: usize,
     pub tbs: usize,
     pub pos: usize,
+    /// a single token or a window on a pair of cards: the large products are split between them
+    pair: Option<&'a PairMem>,
 }
 
 impl Pass<'_> {
@@ -1366,6 +1547,21 @@ impl Pass<'_> {
     /// y = m . x over the pass's tokens, the columns in `segs` separate products.
     pub fn mm(&self, m: &Mat, segs: usize, x: u64, y: u64) -> Result<()> {
         self.mm_of(m, m.groups, segs, self.tbs, x, y)
+    }
+    /// `mm` of one segment. On a pair each card makes half the row groups and takes the other's (kernels/pair.h).
+    fn mm_split(&self, m: &Mat, x: u64, y: u64) -> Result<()> {
+        let Some(p) = self.pair else { return self.mm(m, 1, x, y) };
+        let half = m.groups.div_ceil(2);
+        let ((r0, n), (o0, on)) = if p.k == 0 { ((0, half), (half, m.groups - half)) } else { ((half, m.groups - half), (0, half)) };
+        ensure!(self.tbs == 1, "a pair splits single tokens and windows");
+        let tb = self.tb;
+        ensure!(m.groups * 64 * tb <= p.r, "a product of {} rows by {tb} tokens is larger than a pair's mailbox", m.groups * 64);
+        let (seq, vals, flags) = p.next();
+        let sbs = m.cols / 256;
+        let waves = if sbs % 8 == 0 { 8 } else { 4 };
+        ensure!(sbs % waves == 0, "no kernel for {} columns", m.cols);
+        launch!(self.g, &format!("mmp_{}_{tb}_{waves}", m.ty), (n, 1), 64 * waves; &m.buf, x, y, m.cols, m.groups, r0, vals(p.far), flags(p.far), seq)?;
+        launch!(self.g, "pair_take", (on, 1), 64; y, vals(p.mb.ptr), flags(p.mb.ptr), o0, tb, seq, p.bad)
     }
     /// `mm` with only the matrix's first `groups` * 64 rows.
     pub fn mm_rows(&self, m: &Mat, groups: usize, x: u64, y: u64) -> Result<()> {
@@ -1462,7 +1658,7 @@ impl Pass<'_> {
     fn gdn(&self, w: &Gdn, st: &Buf, conv: &[Buf; 2], inp: &[Buf; 2], flip: usize, tail: Tail) -> Result<()> {
         let (s, new, spec) = (self.sc, flip ^ 1, self.spec());
         let c = if self.tb == 16 { &s.conv } else { &inp[new] };
-        self.mm(&w.qkvz, 1, s.mixed.ptr, s.proj.ptr)?;
+        self.mm_split(&w.qkvz, s.mixed.ptr, s.proj.ptr)?;
         let (vh, qkvz) = (geo().vheads, geo().conv() + geo().val());
         let (ba, rows) = match &w.ba {
             Some(m) => {
@@ -1482,12 +1678,12 @@ impl Pass<'_> {
             return self.mm_half(&w.out, w.out.groups, 1, self.tbs, s.y.ptr);
         }
         launch!(self.g, &self.k("gdn_core"), (vh, 1), 128; st, &inp[flip], tail.pending, c, &s.proj, &w.dt, &w.a, &w.norm, &s.mix_out, self.t, spec)?;
-        self.mm(&w.out, 1, s.mix_out.ptr, s.y.ptr)
+        self.mm_split(&w.out, s.mix_out.ptr, s.y.ptr)
     }
     /// Queries, and the tokens' entries in the attention's caches.
     fn attn_inputs(&self, w: &Attn, k: &Buf, v: &Buf, raw: &Buf, pool: &Buf) -> Result<()> {
         let (s, t, pos) = (self.sc, self.t, self.pos);
-        self.mm(&w.qkv, 1, s.mixed.ptr, s.proj.ptr)?;
+        self.mm_split(&w.qkv, s.mixed.ptr, s.proj.ptr)?;
         self.mm_same(&w.idx, s.mixed.ptr, s.idx_y.ptr)?;
         launch!(self.g, &self.k("attn_prep"), (geo().heads + 4, t), 64; &s.proj, &w.q_norm, &w.k_norm, &s.q, k, v, pos)?;
         launch!(self.g, &self.k("idx_prep"), (5, t), 64; &s.idx_y, &w.idx_q_norm, &w.idx_k_norm, &s.idx_q, raw, pool, pos)
@@ -1504,7 +1700,7 @@ impl Pass<'_> {
         let parts = if t <= WINDOW { ATTN_PARTS } else { 4 };
         launch!(self.g, "attn", (geo().head_groups * parts, t), 64; &s.q, k, v, &s.idx_sel, pos, parts, &s.att_a, &s.att_ml)?;
         launch!(self.g, &self.k("attn_fin"), (geo().heads, t), 64; &s.att_a, &s.att_ml, &s.proj, &s.mix_out, parts)?;
-        self.mm(&w.out, 1, s.mix_out.ptr, s.y.ptr)
+        self.mm_split(&w.out, s.mix_out.ptr, s.y.ptr)
     }
     fn route(&self, w: &Moe) -> Result<()> {
         let s = self.sc;
@@ -1561,8 +1757,13 @@ impl Pass<'_> {
         if tb > 1 {
             let (gu, down) = (format!("moe_guw_{}_{}", w.gate.ty, w.sh_gu.ty), format!("moe_downw_{}_{}", w.down.ty, w.sh_down.ty));
             let jobs = geo().topk * t + t.div_ceil(4);
-            if let Some(m) = team {
-                let (x, p) = (m.x, m.cards);
+            if let Some(p) = self.pair {
+                return self.moe_pair(w, p, &gu, &down, sel);
+            }
+            if let Some(m) = team
+                && let Some(x) = m.x
+            {
+                let p = m.cards;
                 let seq = x.seq.get().wrapping_add(1);
                 x.seq.set(seq);
                 let (boxes, flags, bad) = (x.boxes.as_ptr() as u64, x.flags.as_ptr() as u64, x.bad.as_ptr() as u64);
@@ -1585,8 +1786,70 @@ impl Pass<'_> {
             launch!(self.g, &down, (ng, jobs), 128; &w.down.buf, &w.sh_down.buf, sel, &s.moe_h, &s.jy, t)?;
             return launch!(self.g, "moe_sumw", (ng, t), 64; &s.jy, &s.wsel, &s.y, tb);
         }
+        if let Some(m) = team
+            && let (Some(c), Some(me)) = (m.crew, m.me)
+        {
+            return self.moe_rows(w, layer, sel, m, c, me);
+        }
+        if let Some(p) = self.pair {
+            return self.moe_pair1(w, p, sel);
+        }
         launch!(self.g, &format!("moe_gu1_{}_{}", w.gate.ty, w.sh_gu.ty), (picks * frg, 1), gub; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, sh_up, sel, &s.mixed, &s.moe_h)?;
         launch!(self.g, &format!("moe_down1_{}_{}", w.down.ty, w.sh_down.ty), (ng, 1), 64 * picks; &w.down.buf, &w.sh_down.buf, sel, &s.wsel, &s.moe_h, &s.y)
+    }
+    /// A window's experts on a pair: each card the picks of half the experts, then the two swap what they made
+    /// (kernels/pair.h); y bit for bit as one card makes it.
+    fn moe_pair(&self, w: &Moe, p: &PairMem, gu: &str, down: &str, sel: u64) -> Result<()> {
+        let (s, t, tb) = (self.sc, self.t, self.tb);
+        let (frg, ng, gub, picks) = (geo().ff / 64, geo().n / 64, geo().n / 4, geo().topk + 1);
+        ensure!(t * picks * geo().n <= p.r, "a window's experts are larger than a pair's mailbox");
+        let (seq, vals, flags) = p.next();
+        // card 0 also the shared expert, whose jobs come last
+        let jobs = geo().topk * t + if p.k == 0 { t.div_ceil(4) } else { 0 };
+        launch!(self.g, "pair_strike", (1, 1), 64; sel, &p.sel, p.k, t)?;
+        launch!(self.g, gu, (jobs * frg, 1), gub; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, w.sh_gu.buf.ptr + w.sh_up_off, &p.sel, &s.rows4, &s.moe_h, t)?;
+        launch!(self.g, down, (ng, jobs), 128; &w.down.buf, &w.sh_down.buf, &p.sel, &s.moe_h, &s.jy, t)?;
+        launch!(self.g, "pair_rows", (t * picks, 1), 256; &s.jy, &p.sel, p.k, vals(p.far), flags(p.far), vals(p.mb.ptr), flags(p.mb.ptr), seq, p.bad)?;
+        launch!(self.g, "moe_sumw", (ng, t), 64; &s.jy, &s.wsel, &s.y, tb)
+    }
+    /// A single token's experts on a pair, each card half the rows of gate | up and of down (kernels/pair.h); y bit for
+    /// bit as one card makes it.
+    fn moe_pair1(&self, w: &Moe, p: &PairMem, sel: u64) -> Result<()> {
+        let s = self.sc;
+        let (picks, frg, ng, gub) = (geo().topk + 1, geo().ff / 64, geo().n / 64, geo().n / 4);
+        ensure!(frg % 2 == 0 && ng % 2 == 0, "experts of an odd number of row groups");
+        let (seq, vals, flags) = p.next();
+        let sh_up = w.sh_gu.buf.ptr + w.sh_up_off;
+        launch!(self.g, &format!("moe_gu1p_{}_{}", w.gate.ty, w.sh_gu.ty), (picks * frg / 2, 1), gub; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, sh_up, sel, &s.mixed, &s.moe_h, p.k, vals(p.far), flags(p.far), seq)?;
+        launch!(self.g, "pair_take_h", (picks * frg / 2, 1), 64; &s.moe_h, vals(p.mb.ptr), flags(p.mb.ptr), 1 - p.k, seq, p.bad)?;
+        let (seq, vals, flags) = p.next();
+        let (r0, o0) = if p.k == 0 { (0, ng / 2) } else { (ng / 2, 0) };
+        launch!(self.g, &format!("moe_down1p_{}_{}", w.down.ty, w.sh_down.ty), (ng / 2, 1), 64 * picks; &w.down.buf, &w.sh_down.buf, sel, &s.wsel, &s.moe_h, &s.y, r0, vals(p.far), flags(p.far), seq)?;
+        launch!(self.g, "pair_take", (ng / 2, 1), 64; &s.y, vals(p.mb.ptr), flags(p.mb.ptr), o0, 1usize, seq, p.bad)
+    }
+    /// One token's experts on all cards, each its rows of them (kernels/rows.h); y as `moe_few` leaves it, bit for bit.
+    fn moe_rows(&self, w: &Moe, layer: usize, sel: u64, m: &Team, crew: &Crew, me: &Card) -> Result<()> {
+        let (s, p, home) = (self.sc, m.cards, m.home);
+        let seq = crew.seq.get().wrapping_add(1);
+        crew.seq.set(seq);
+        let bad = crew.bad.as_ptr() as u64;
+        let (picks, frg, ng, gub) = (geo().topk + 1, geo().ff / 64, geo().n / 64, geo().n / 4);
+        let (gu, down) = (format!("moe_gup_{}_{}", w.gate.ty, w.sh_gu.ty), format!("moe_downp_{}_{}", w.down.ty, w.sh_down.ty));
+        let run = |g: &Gpu, k: usize, r: &Rows, o: &RowMem, sel: u64, x: u64, ws: u64, y: u64| -> Result<()> {
+            g.bind()?;
+            launch!(g, &gu, (picks * frg / p, 1), gub; &r.gate.buf, &r.up.buf, &r.sh_gu.buf, r.sh_gu.buf.ptr + r.sh_up_off, sel, x, ws, &o.bx, p, k, home, seq, bad)?;
+            launch!(g, &down, (ng / p, 1), 64 * picks; &r.down.buf, &r.sh_down.buf, sel, ws, y, &o.bx, p, k, home, seq, bad)
+        };
+        for (k, c) in &m.others {
+            let o = c.rmem.as_ref().unwrap();
+            c.gpu.tag(" other");
+            run(&c.gpu, *k, &c.rows[layer], o, o.sel.ptr, 0, o.ws.ptr, 0)?;
+            c.gpu.tag("");
+        }
+        self.g.tag(" home");
+        run(self.g, home, &me.rows[layer], me.rmem.as_ref().unwrap(), sel, s.mixed.ptr, s.wsel.ptr, s.y.ptr)?;
+        self.g.tag("");
+        Ok(())
     }
     fn moe_many(&self, w: &Moe) -> Result<()> {
         let (s, t) = (self.sc, self.t);

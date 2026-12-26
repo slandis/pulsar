@@ -7,9 +7,10 @@
 // Y[seg][row] = W[row][cols of seg] . X[cols of seg]. Block: (row group * segs + seg, token block); S waves share the
 // columns and meet in LDS. Y: [token block][segs][rows][TB]. C other than 4: a wave takes just C times 64 columns. The time of a
 // small product is that of one wave, so with several tokens more and shorter waves are faster
+// rg0: the blocks are row groups rg0 .. (kernels/pair.h)
 template <int TY, int TB, int S, int C = 4>
-INL void mm_body(const u32* W, const float* X, float* Y, int cols, int segs, int rgs) {
-    const int rg = blockIdx.x / segs, seg = blockIdx.x % segs, tb = blockIdx.y, w = wave(), l = lane();
+INL void mm_body(const u32* W, const float* X, float* Y, int cols, int segs, int rgs, int rg0 = 0) {
+    const int rg = rg0 + blockIdx.x / segs, seg = blockIdx.x % segs, tb = blockIdx.y, w = wave(), l = lane();
     const int cells = cols / 64, per = C != 4 ? 1 : cells / 4 / S, mine = C != 4 ? C : per * 4;
     // weights in words a lane; a multiple of 256 columns before wave 0
     const u32* p = W + (((size_t) rg * segs + seg) * cells * sw<TY>() / 4 + w * mine * sw<TY>() / 4) * 64 + l;
@@ -816,8 +817,11 @@ template <int TY, int n> INL float row_sum(const u32* p, cfloat* x, const u32* t
 // One token: h[e] = silu(gate_e . x) * (up_e . x), e < TOPK routed, e = TOPK the shared expert; sel: where they are in G, U and
 // Dn. x: [N]. Blocks (PICKS * FRG) of GUB; waves 0 .. NH - 1 the gate's parts of 512 columns, the others the up's
 template <int TY, int TS>
-INL void moe_gu_body(const u32* G, const u32* U, const u32* sG, const u32* sU, const int* sel, const float* x, float* h) {
-    const int e = blockIdx.x / FRG, rg = blockIdx.x % FRG, w = wave(), l = lane(), cs = (w % NH) * 2;
+// k >= 0 (kernels/pair.h): half the row groups of each expert, k FRG / 2 ..; each row also to `far`
+INL void moe_gu_body(const u32* G, const u32* U, const u32* sG, const u32* sU, const int* sel, const float* x, float* h,
+                     int k = -1, float* far = nullptr) {
+    const int e = k < 0 ? blockIdx.x / FRG : blockIdx.x / (FRG / 2), w = wave(), l = lane(), cs = (w % NH) * 2;
+    const int rg = k < 0 ? blockIdx.x % FRG : k * (FRG / 2) + blockIdx.x % (FRG / 2);
     __shared__ float part[2 * NH][64];
     TABLE(TY, tab)
     cfloat* xs = K(x) + cs * 256;
@@ -826,14 +830,18 @@ INL void moe_gu_body(const u32* G, const u32* U, const u32* sG, const u32* sU, c
     __syncthreads();
     if (w == 0) {
         auto sum = PART_SUM([l], );
-        h[(size_t) e * FF + rg * 64 + l] = silu(sum(0)) * sum(NH);
+        const float v = silu(sum(0)) * sum(NH);
+        h[(size_t) e * FF + rg * 64 + l] = v;
+        if (far) far[(size_t) e * FF + rg * 64 + l] = v;
     }
 }
 template <int TY> INL constexpr int down_words() { return FRG * sw<TY>() / 4; }   // a lane's words of a row of `down`
 // y = sum_e ws[e] down_e . h[e]. Blocks (NG) of 64 * PICKS: a wave an expert
 template <int TY, int TS>
-INL void moe_down_body(const u32* Dn, const u32* sD, const int* sel, const float* ws, const float* h, float* y) {
-    const int rg = blockIdx.x, w = wave(), l = lane();
+// rg0, far: as in moe_gu_body
+INL void moe_down_body(const u32* Dn, const u32* sD, const int* sel, const float* ws, const float* h, float* y,
+                       int rg0 = 0, float* far = nullptr) {
+    const int rg = rg0 + blockIdx.x, w = wave(), l = lane();
     __shared__ float part[PICKS][64];
     cfloat* xs = K(h) + (size_t) w * FF;
     float a;
@@ -846,6 +854,7 @@ INL void moe_down_body(const u32* Dn, const u32* sD, const int* sel, const float
 #pragma unroll
         for (int k = 1; k < PICKS; ++k) s += part[k][l];
         y[rg * 64 + l] = s;
+        if (far) far[rg * 64 + l] = s;
     }
 }
 // A window's T <= 8 tokens often want the same experts (35 different ones among the 64 picks of 8 tokens), so there a
@@ -1155,4 +1164,6 @@ TBS(F)
 #include "cache.h"
 #else
 #include "share.h"
+#include "rows.h"
+#include "pair.h"
 #endif

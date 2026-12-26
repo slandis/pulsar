@@ -53,6 +53,79 @@ result), and exchanges the halves inside long-running kernels through flags in t
   two cards takes 3.7 us a round trip through card memory, 4.1 through pinned host memory. The 25 us of the expert split's
   round trip is therefore mostly pulsar's own (launches, events, the waiting kernel), and a layer split over all four cards,
   with some 80 exchanges a token, looks worth a try. It is a large change.
+- Stage 0 of the layer split, measured on 2026-12-25 with `handoff/tools/gather.hip` (build line at its top): four cards
+  gather a vector inside one kernel in 7 us a round when each card's share is up to 2 KB (Qwen4's 2048 values), 16 us at
+  8 KB (the 8192-wide residual), 44 us at 32 KB, with one block copying (more blocks should help the large ones); through
+  pinned host memory 12, 17 and 48 us; as one kernel a round 10, 19 and 47 us. Two cards: 4, 5 and 12 us. A kernel costs at
+  least 4.4 us back to back. Estimate from the profile of a token: products and experts a quarter each (at least 4.4 us a
+  kernel) 2.9 ms, the kernels every card still runs 2.0 ms, some 200 gathers 1.4 ms: about 6.3 ms a token against 14.5,
+  so 125 to 155 tokens/s without drafts against 68.
+- Stage 1, on branch `split-stage0` (2026-12-25): `--rows` (2 or 4 cards, Qwen4) gives every card a quarter of the rows of
+  every expert (some 5 GiB more a card; `--split-from` is then off) and runs each single token's experts on all cards
+  (`kernels/rows.h`, `moe_rows` in src/engine.rs): `moe_gup` (the layer's card posts the token, every block posts its rows
+  of h to all cards) and `moe_downp` (the others post their rows of y to the layer's card), mailboxes in uncached memory on
+  each card, a flag a block, plain stores. Bit for bit the one-card answer: `compare --paths-only --lengths 66` with
+  `--drafts 0` matches `--split-from 0` in every number. But no faster: 66.9 to 68.9 tokens/s against 69.8 (with 7 kernels
+  a layer, 66.0). Timed with `PULSAR_EVENTS=1` (below), less some 7 us an event pair adds, on the layer's card a layer:
+  gate | up 44 to 51 us on one card (10.6 MB, some 240 GB/s), 37 to 38 us split (2.65 MB, some 70 GB/s); down some 30 us
+  on one card, some 45 us split with the waits for the others' h and y (27 us on the others). A quarter of the rows is a
+  quarter of the blocks, 18 gate | up blocks for 64 compute units, each as slow as before; the trades take the rest. The
+  experts are some 3.7 of the 18.1 ms a token takes timed with events, so even a perfect split would give some 85 tokens/s.
+  To gain, a card would have to spread its quarter over some 72 blocks again (more waves a row group, fewer columns each),
+  which changes the order of the sums (one fma chain a row), so no longer bit for bit; the same could help the one-card
+  gate | up kernels. The stage-0 estimate is therefore wrong for one token. Not merged. One bench run hung (a card at 100 %, the others idle) and 8 runs after it did not; cause
+  not found, so `--rows` stays experimental. It cannot run under PULSAR_PROFILE, which waits after each launch.
+- `PULSAR_EVENTS=1` (src/hip.rs): every launch on a card's main stream is timed between two events, by kernel and card,
+  with nothing waiting, so kernels that wait for other cards can be timed; `Gpu::tag` adds a label (`moe_rows` tags " home"
+  and " other"). Each launch costs some 7 us more, and writing runs at some 48 tokens/s instead of 70.
+- Two pairs (2026-12-26), proposed: cards 0+1 hold layers 0 to 19 and cards 2+3 layers 20 to 39, as two cards do now,
+  and within a pair every layer is cut in half across the two cards (ruby's way), so that a token reads half the weights a
+  card where today one card reads them all. `handoff/tools/p2p.hip` again: every pair alike (8.1 to 8.4 GB/s, a flag's
+  round trip 3.7 to 3.8 us), so which cards pair does not matter. From `PULSAR_PROFILE=1 bench` on four cards without
+  drafts (14.6 ms of kernels a token), by what a two-way split does to each part: the large Q8_0 products (the recurrent
+  layers' qkv_gate 26.7 MB and ssm_out 8.9 MB, attention's q, k, v and output; 80 of the 161 `mm_8` launches a token)
+  some 4.5 ms, halved; the output head 1.08 ms, halved; the experts 3.3 ms (83 us a layer), some 58 us a layer with
+  gate | up split by rows and the down by the same columns, so that nothing passes between them (gate | up 38 us as
+  measured in stage 1, a down wave one column block, some 15 us, one 8 KB sum 5 us); the hyper-connections' products
+  (8192 columns by 260 rows and 256 by 8192) some 2.0 ms, halved only if the residual is split too; `gdn_core`, `attn`,
+  `gdn_conv` 1.6 ms, of which `gdn_core` does not shrink by heads (a block a head, 32 blocks for 64 units) but does by the
+  rows of each head's state, which are updated apart; some 2.0 ms of small kernels (router, top 8, combine, norms, prep)
+  that both cards would run in full; 2 exchanges of 8 KB a layer, some 0.4 ms. In all 9.8 to 11.3 ms a token, some 88 to
+  100 tokens/s against 70, near ruby's 113 on two MI25s. Four ways would halve the large products again but not the
+  some 4 ms of small kernels and the floors, which is why stage 0's estimate was too high. Step 1: the large products
+  and the head only, some 80 tokens/s.
+- Two pairs, step 1 (`--pairs`, branch `pairs`, 2026-12-26): cards 0+1 hold layers 0 to 21, 2+3 layers 22 to 39 and the
+  head, each card of a pair all its pair's weights (11.0 to 11.2 GiB). For a single token the large products (qkv_gate,
+  ssm_out, attention's qkv and output) and the head are cut by row groups: `mmp_*` (kernels/pair.h) writes each block's
+  rows also into the other card's uncached mailbox and raises a flag a block (release, system scope); `pair_take` waits
+  for the other card's flags and copies its rows in. Two mailboxes alternate by count, so no card overwrites what the
+  other has yet to read. The host queues the two cards of a pair layer by layer. Windows, prompts and drafts run whole on
+  both cards (the draft layer, on the last card only, never splits). Bit for bit as `--gpus 0,2` (200 tokens of `run`,
+  `compare --paths-only --lengths 66` with and without the draft layer). Writing without drafts 78.0 / 76.8 / 72.0
+  tokens/s after 128 / 1024 / 4096 tokens against 69.3 / 67.8 / 63.9 on four cards; with drafts (`pulsar drafts`) 100.4
+  new, 149.2 repeating against 111.5 and 170.7, since windows are not cut and the four-card window expert split is off;
+  reading 944 / 1503 / 1722 against 1151 / 2366 / 3066 (two stages, not four). PULSAR_PROFILE cannot run with pairs.
+- Two pairs, windows: windows of 4 and 8 split the same products (a window is one token block, so the other card's
+  rows are one stretch; `pair_send` copies a block's rows in 16 bytes a lane: storing each row's TB values straight to
+  the other card, words 4 TB bytes apart, made split windows slower than whole ones). The head stays whole for windows.
+  A window's experts: `pair_strike` deals its different experts out by number, the first two to card 1 (card 0 has the
+  shared expert, Q8_0, some two experts' weight), then by turns, so an expert's picks stay on one card; `pair_rows`
+  swaps the rows of jy each card made, and both sum all picks: bit for bit (dealt by parity card 0 had more, 21.4 ms
+  for a window of 4 against 20.4). Still as `--gpus 0,2` in every number of `compare`, with and without the draft
+  layer. Windows of 1 / 4 / 8 tokens 13.0 / 20.4 / 30.9 ms against 14.6 / 20.2 / 28.4 on four cards; with drafts 112.6
+  new, 168.9 repeating, 222.2 numbered against 111.5, 170.7, 235.6; without 78.9 / 76.8 / 71.4 after 128 / 1024 / 4096
+  tokens. Half a product is not half the time: half of ssm_out is 16 blocks on 64 compute units, half of qkv_gate 97
+  (one token: in 46.5 us, out 27.9 with events). 16 shorter waves were worse for the inputs (130 us for one token) and
+  3 to 6 us better for the outputs, at the price of the order of the sums: dropped.
+- Two pairs, a single token's experts: by rows. `moe_gu1p` makes half the row groups of every pick's gate | up and sends
+  them (`pair_take_h` brings the other half of h), then `moe_down1p` half of y's row groups from the whole h, which
+  `pair_take` brings over: bit for bit, `compare` still as `--gpus 0,2` with and without the draft layer. A token 12.2 ms
+  against 13.0; without drafts 83.7 / 81.6 / 72.9 tokens/s after 128 / 1024 / 4096 tokens (four cards 69.3 / 67.8 /
+  63.9); with drafts unchanged (112.6 new, 168.7 repeating, 219.8 numbered). Gate | up 52 -> 33 us a launch, down only
+  37 -> 33 (half is 16 blocks); down whole on both cards, one swap fewer, came out even, within the noise of a few
+  tokens/s between runs. Left on a token: the split mixer products (37 us each), the hyper-connections' products, which
+  both cards make whole (splitting them means splitting the 8192-wide residual), and the swaps (some 10 us a launch
+  with events).
 - Smaller ones: copying that goes on after a break with 2 matching tokens, and carries a renamed word into later copies; a
   layer's router, experts and sum in one kernel; HIP graphs (1 to 2%); several requests' tokens in one pass, for serving.
 - Taken: the updated draft layer for Qwen4, and copying that also searches the prompt without its line numbers (README).
