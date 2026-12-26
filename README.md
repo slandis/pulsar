@@ -19,6 +19,9 @@ Needs Rust, `hipcc` and the HIP runtime. rocBLAS is not used.
     pulsar tokenize -m MODEL_DIR < texts.json
 
 Qwen3.8-Flash-Next has its draft layer in a file of its own: add `--mtp mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf`.
+Qwen4-35B-A3B carries one in its GGUF, but Qwen updated those weights on 2026-12-07, after unsloth's UD files were made:
+add `--mtp mtp-Qwen4-35B-A3B-1207-Q8_0.gguf` (873 MiB, from `Goldd1/Qwen4-35B-A3B-MTP-GGUF` on Hugging Face, Qwen's
+`mtp.*` tensors of commit `e45bb9529f2e` in Q8_0) for drafts that hold more often. The file holds the draft layer alone.
 
 `--gpus all` ignores `HIP_VISIBLE_DEVICES` and `ROCR_VISIBLE_DEVICES`; without `--gpus` they apply. Other options:
 `--ctx`, `--chunk`, `--snapshots`, `--drafts 0` (no drafting), `--lookup 0` (no copying), `--engram-mmap` (leave the table in its file, in the page cache), `--threads N` (CPU threads that prepare the input, 8 by default; loading uses every core), `--low-cpu` (sleep while waiting for the cards); for `serve` also
@@ -202,6 +205,18 @@ runs). Reading, tokens/s (`pulsar bench`):
 Writing gains nothing, as a token passes through the cards in turn: without drafts 68.7 on three cards and 68.2 on four;
 with copying, DFlash 2 and the experts split 118 and 119 for new text, 173 and 168 for repeating text (`pulsar drafts`). A
 single token takes 14.6 ms on both, a window of 8 29.1 and 28.5 ms. Each card holds 3.6 to 3.9 GiB of the others' experts.
+
+The draft layer of 2026-12-07 (`--mtp`, above), four cards, same session, writing in tokens/s (`pulsar drafts`):
+
+| | new text | repeating text |
+|---|---|---|
+| the GGUF's own draft layer, with copying | 103.4 | 157.7 |
+| the new one, with copying | 112.1 | 171.7 |
+| the new one with DFlash 2 as well | 116.5 | 167.9 |
+
+Code goes from 121 to 151, extending a class from 180 to 198. Its third drafts held 51 times in 60 on the code prompt, against
+16 in 46; a draft takes 1.20 ms instead of 1.13 (Q8_0 against the GGUF's Q5_K). Alone it is about as fast as the old one with
+DFlash 2 (119 and 168 in the run above), and DFlash 2 adds little to it: its rule (`--dflash-from`) was chosen with the old one.
 
 ### Qwen3.8-Flash-Next
 

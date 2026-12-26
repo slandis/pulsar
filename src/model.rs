@@ -153,12 +153,21 @@ impl Config {
         let k = |s: &str| format!("{ARCH}.{s}");
         let arch = g.str("general.architecture")?;
         ensure!(arch == ARCH, "the draft layer is for {arch} models");
+        // a file that holds the draft layer alone (such as the head of 2026-12-07 for Qwen4-35B-A3B) may leave out the sizes
+        // the model already gives; the shapes of its tensors are checked when they are loaded
+        let given = ["block_count", "nextn_predict_layers", "embedding_length"];
         for (key, want) in [("block_count", self.layers + 1), ("nextn_predict_layers", 1), ("embedding_length", z.n), ("expert_count", z.experts), ("expert_used_count", z.topk), ("attention.head_count", z.heads)] {
-            let v = g.int(&k(key))?;
-            ensure!(v == want as i64, "{key} of the draft layer's file is {v}, and the model needs {want}");
+            match g.int(&k(key)) {
+                Ok(v) => ensure!(v == want as i64, "{key} of the draft layer's file is {v}, and the model needs {want}"),
+                Err(_) if !given.contains(&key) => {}
+                Err(e) => return Err(e),
+            }
         }
-        let kinds = g.ints(&k("attention.compress_ratios"))?;
-        ensure!(kinds.get(self.layers).is_some_and(|r| *r > 0), "the draft layer is not one with a sparse attention");
+        let sparse = match g.ints(&k("attention.compress_ratios")) {
+            Ok(kinds) => kinds.get(self.layers).is_some_and(|r| *r > 0),
+            Err(_) => self.attn.get(self.layers) == Some(&true),   // the model's own draft layer is one
+        };
+        ensure!(sparse, "the draft layer is not one with a sparse attention");
         self.attn.truncate(self.layers);
         self.attn.push(true);
         self.mtp = true;

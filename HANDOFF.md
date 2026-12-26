@@ -16,7 +16,9 @@ December 2026 and dropped without merging.
 - HIP index: 0 = c3:00.0, 1 = 83:00.0 (the fourth card), 2 = 43:00.0, 3 = 03:00.0. `--gpus 0,2,3` is the old three. Cargo is in
   `~/.cargo/bin`, which is not on PATH.
 - Models: `~/models/unsloth/Qwen4-35B-A3B/UD-Q4_K_XL`, `~/models/unsloth/Qwen3.8-Flash-Next/UD-IQ4_XS`; drafters in
-  `~/models/unsloth/Qwen3.8-Flash-Next/MTP`, `~/models/incoai/Qwen3.8-Flash-Next-DFlash2`, `~/models/gufo-org/Qwen4-35B-A3B-DFlash2`.
+  `~/models/unsloth/Qwen3.8-Flash-Next/MTP`, `~/models/incoai/Qwen3.8-Flash-Next-DFlash2`, `~/models/gufo-org/Qwen4-35B-A3B-DFlash2`, and Qwen4's updated draft
+  layer (2026-12-07, downloaded 2026-12-25, sha256 `da9dd83a...8ae265`) in `~/models/Goldd1/Qwen4-35B-A3B-MTP-GGUF`. The UD-Q4_K_XL
+  file has the old draft layer: all 30 tensors differ.
 
 ## Settings for Flash-Next
 
@@ -32,6 +34,25 @@ Leave `--dflash` out. One card is refused. `--shared-chunk` is 256 by default he
   found, follow-ups, the context limit and llama.cpp's answer (`ref60k.json`) were all right; speeds are in the README.
 - Tested on 2026-12-20: the same with `--parallel 2` and `--ctx 43008`, the most that fits with the draft layer, with prompts up to
   42,630 tokens. Facts, follow-ups, answers against those alone and both conversations at the limit were all right.
+
+## Ideas from ruby-gfx900
+
+`~/ruby-gfx900` (MIT, read only, looked at on 2026-12-25) is another engine for gfx900. It writes Qwen4 at 113 tokens/s without
+drafts on two MI25s (its own figures, at 250 W), against pulsar's 68. Not through faster kernels: pulsar's single-token
+products read weights at about 350 GB/s (`pulsar verify`), near what a WX 9100 gives, and a token is 14.5 ms of kernels
+reading about 4.8 GB, one card after another, so more cards do not write faster. Ruby cuts every matrix of a layer by output
+rows over both cards, each expert too, so each card reads half the weights of every token (bit for bit the one-card
+result), and exchanges the halves inside long-running kernels through flags in the other card's memory.
+
+- Measured here on 2026-12-25 (a HIP test in the session's scratch space, not kept): every card has peer access to every other
+  and all 16 GiB of its memory visible; copies run at about 8 GB/s each way; a flag passed back and forth between kernels on
+  two cards takes 3.7 us a round trip through card memory, 4.1 through pinned host memory. The 25 us of the expert split's
+  round trip is therefore mostly pulsar's own (launches, events, the waiting kernel), and a layer split over all four cards,
+  with some 80 exchanges a token, looks worth a try. It is a large change.
+- Smaller ones: copying that searches the prompt also without its line numbers (`cat -n`, `grep -n`, diffs), goes on after a
+  break with 2 matching tokens, and carries a renamed word into later copies; windows of up to 24 copied tokens; a layer's
+  router, experts and sum in one kernel; HIP graphs (1 to 2%).
+- Taken: the updated draft layer for Qwen4 (README).
 
 ## Learned the hard way
 
