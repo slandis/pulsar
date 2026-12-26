@@ -1791,6 +1791,9 @@ impl Pass<'_> {
         {
             return self.moe_rows(w, layer, sel, m, c, me);
         }
+        if let Some(p) = self.pair {
+            return self.moe_pair1(w, p, sel);
+        }
         launch!(self.g, &format!("moe_gu1_{}_{}", w.gate.ty, w.sh_gu.ty), (picks * frg, 1), gub; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, sh_up, sel, &s.mixed, &s.moe_h)?;
         launch!(self.g, &format!("moe_down1_{}_{}", w.down.ty, w.sh_down.ty), (ng, 1), 64 * picks; &w.down.buf, &w.sh_down.buf, sel, &s.wsel, &s.moe_h, &s.y)
     }
@@ -1808,6 +1811,21 @@ impl Pass<'_> {
         launch!(self.g, down, (ng, jobs), 128; &w.down.buf, &w.sh_down.buf, &p.sel, &s.moe_h, &s.jy, t)?;
         launch!(self.g, "pair_rows", (t * picks, 1), 256; &s.jy, &p.sel, p.k, vals(p.far), flags(p.far), vals(p.mb.ptr), flags(p.mb.ptr), seq, p.bad)?;
         launch!(self.g, "moe_sumw", (ng, t), 64; &s.jy, &s.wsel, &s.y, tb)
+    }
+    /// A single token's experts on a pair, each card half the rows of gate | up and of down (kernels/pair.h); y bit for
+    /// bit as one card makes it.
+    fn moe_pair1(&self, w: &Moe, p: &PairMem, sel: u64) -> Result<()> {
+        let s = self.sc;
+        let (picks, frg, ng, gub) = (geo().topk + 1, geo().ff / 64, geo().n / 64, geo().n / 4);
+        ensure!(frg % 2 == 0 && ng % 2 == 0, "experts of an odd number of row groups");
+        let (seq, vals, flags) = p.next();
+        let sh_up = w.sh_gu.buf.ptr + w.sh_up_off;
+        launch!(self.g, &format!("moe_gu1p_{}_{}", w.gate.ty, w.sh_gu.ty), (picks * frg / 2, 1), gub; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, sh_up, sel, &s.mixed, &s.moe_h, p.k, vals(p.far), flags(p.far), seq)?;
+        launch!(self.g, "pair_take_h", (picks * frg / 2, 1), 64; &s.moe_h, vals(p.mb.ptr), flags(p.mb.ptr), 1 - p.k, seq, p.bad)?;
+        let (seq, vals, flags) = p.next();
+        let (r0, o0) = if p.k == 0 { (0, ng / 2) } else { (ng / 2, 0) };
+        launch!(self.g, &format!("moe_down1p_{}_{}", w.down.ty, w.sh_down.ty), (ng / 2, 1), 64 * picks; &w.down.buf, &w.sh_down.buf, sel, &s.wsel, &s.moe_h, &s.y, r0, vals(p.far), flags(p.far), seq)?;
+        launch!(self.g, "pair_take", (ng / 2, 1), 64; &s.y, vals(p.mb.ptr), flags(p.mb.ptr), o0, 1usize, seq, p.bad)
     }
     /// One token's experts on all cards, each its rows of them (kernels/rows.h); y as `moe_few` leaves it, bit for bit.
     fn moe_rows(&self, w: &Moe, layer: usize, sel: u64, m: &Team, crew: &Crew, me: &Card) -> Result<()> {

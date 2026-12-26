@@ -116,8 +116,16 @@ result), and exchanges the halves inside long-running kernels through flags in t
   new, 168.9 repeating, 222.2 numbered against 111.5, 170.7, 235.6; without 78.9 / 76.8 / 71.4 after 128 / 1024 / 4096
   tokens. Half a product is not half the time: half of ssm_out is 16 blocks on 64 compute units, half of qkv_gate 97
   (one token: in 46.5 us, out 27.9 with events). 16 shorter waves were worse for the inputs (130 us for one token) and
-  3 to 6 us better for the outputs, at the price of the order of the sums: dropped. Next: a single token's experts on
-  the pair, some 1.6 ms a token less some 0.5 of swaps.
+  3 to 6 us better for the outputs, at the price of the order of the sums: dropped.
+- Two pairs, a single token's experts: by rows. `moe_gu1p` makes half the row groups of every pick's gate | up and sends
+  them (`pair_take_h` brings the other half of h), then `moe_down1p` half of y's row groups from the whole h, which
+  `pair_take` brings over: bit for bit, `compare` still as `--gpus 0,2` with and without the draft layer. A token 12.2 ms
+  against 13.0; without drafts 83.7 / 81.6 / 72.9 tokens/s after 128 / 1024 / 4096 tokens (four cards 69.3 / 67.8 /
+  63.9); with drafts unchanged (112.6 new, 168.7 repeating, 219.8 numbered). Gate | up 52 -> 33 us a launch, down only
+  37 -> 33 (half is 16 blocks); down whole on both cards, one swap fewer, came out even, within the noise of a few
+  tokens/s between runs. Left on a token: the split mixer products (37 us each), the hyper-connections' products, which
+  both cards make whole (splitting them means splitting the 8192-wide residual), and the swaps (some 10 us a launch
+  with events).
 - Smaller ones: copying that goes on after a break with 2 matching tokens, and carries a renamed word into later copies; a
   layer's router, experts and sum in one kernel; HIP graphs (1 to 2%); several requests' tokens in one pass, for serving.
 - Taken: the updated draft layer for Qwen4, and copying that also searches the prompt without its line numbers (README).
