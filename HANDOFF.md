@@ -53,6 +53,13 @@ result), and exchanges the halves inside long-running kernels through flags in t
   two cards takes 3.7 us a round trip through card memory, 4.1 through pinned host memory. The 25 us of the expert split's
   round trip is therefore mostly pulsar's own (launches, events, the waiting kernel), and a layer split over all four cards,
   with some 80 exchanges a token, looks worth a try. It is a large change.
+- Stage 0 of the layer split, measured on 2026-12-25 with `handoff/tools/gather.hip` (build line at its top): four cards
+  gather a vector inside one kernel in 7 us a round when each card's share is up to 2 KB (Qwen4's 2048 values), 16 us at
+  8 KB (the 8192-wide residual), 44 us at 32 KB, with one block copying (more blocks should help the large ones); through
+  pinned host memory 12, 17 and 48 us; as one kernel a round 10, 19 and 47 us. Two cards: 4, 5 and 12 us. A kernel costs at
+  least 4.4 us back to back. Estimate from the profile of a token: products and experts a quarter each (at least 4.4 us a
+  kernel) 2.9 ms, the kernels every card still runs 2.0 ms, some 200 gathers 1.4 ms: about 6.3 ms a token against 14.5,
+  so 125 to 155 tokens/s without drafts against 68. Stage 1, the experts split across all cards, is next.
 - Smaller ones: copying that goes on after a break with 2 matching tokens, and carries a renamed word into later copies; a
   layer's router, experts and sum in one kernel; HIP graphs (1 to 2%); several requests' tokens in one pass, for serving.
 - Taken: the updated draft layer for Qwen4, and copying that also searches the prompt without its line numbers (README).
