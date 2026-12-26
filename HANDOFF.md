@@ -1,6 +1,6 @@
 # Handoff: pulsar
 
-State on 2026-12-25: `main` at `3cca703`, four-card figures on the branch `four-cards`. The README has the design, options and all speeds; this has what it does not.
+State on 2026-12-25: `main` holds all work, including the four-card figures. The README has the design, options and all speeds; this has what it does not.
 
 ## What it is
 
