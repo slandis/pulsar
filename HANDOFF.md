@@ -78,6 +78,22 @@ result), and exchanges the halves inside long-running kernels through flags in t
 - `PULSAR_EVENTS=1` (src/hip.rs): every launch on a card's main stream is timed between two events, by kernel and card,
   with nothing waiting, so kernels that wait for other cards can be timed; `Gpu::tag` adds a label (`moe_rows` tags " home"
   and " other"). Each launch costs some 7 us more, and writing runs at some 48 tokens/s instead of 70.
+- Two pairs (2026-12-26), proposed: cards 0+1 hold layers 0 to 19 and cards 2+3 layers 20 to 39, as two cards do now,
+  and within a pair every layer is cut in half across the two cards (ruby's way), so that a token reads half the weights a
+  card where today one card reads them all. `handoff/tools/p2p.hip` again: every pair alike (8.1 to 8.4 GB/s, a flag's
+  round trip 3.7 to 3.8 us), so which cards pair does not matter. From `PULSAR_PROFILE=1 bench` on four cards without
+  drafts (14.6 ms of kernels a token), by what a two-way split does to each part: the large Q8_0 products (the recurrent
+  layers' qkv_gate 26.7 MB and ssm_out 8.9 MB, attention's q, k, v and output; 80 of the 161 `mm_8` launches a token)
+  some 4.5 ms, halved; the output head 1.08 ms, halved; the experts 3.3 ms (83 us a layer), some 58 us a layer with
+  gate | up split by rows and the down by the same columns, so that nothing passes between them (gate | up 38 us as
+  measured in stage 1, a down wave one column block, some 15 us, one 8 KB sum 5 us); the hyper-connections' products
+  (8192 columns by 260 rows and 256 by 8192) some 2.0 ms, halved only if the residual is split too; `gdn_core`, `attn`,
+  `gdn_conv` 1.6 ms, of which `gdn_core` does not shrink by heads (a block a head, 32 blocks for 64 units) but does by the
+  rows of each head's state, which are updated apart; some 2.0 ms of small kernels (router, top 8, combine, norms, prep)
+  that both cards would run in full; 2 exchanges of 8 KB a layer, some 0.4 ms. In all 9.8 to 11.3 ms a token, some 88 to
+  100 tokens/s against 70, near ruby's 113 on two MI25s. Four ways would halve the large products again but not the
+  some 4 ms of small kernels and the floors, which is why stage 0's estimate was too high. Step 1: the large products
+  and the head only, some 80 tokens/s.
 - Smaller ones: copying that goes on after a break with 2 matching tokens, and carries a renamed word into later copies; a
   layer's router, experts and sum in one kernel; HIP graphs (1 to 2%); several requests' tokens in one pass, for serving.
 - Taken: the updated draft layer for Qwen4, and copying that also searches the prompt without its line numbers (README).
