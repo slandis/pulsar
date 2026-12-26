@@ -144,7 +144,9 @@ kernels. Each card then reads half the weights of every token. Three attempts he
   halves alternate by exchange count, so neither card can overwrite what the other still has to read. The experts: a
   single token's by rows (half of gate | up, swapped as `h`, then half of down's rows of `y`); a window's by expert, dealt
   out by number (card 1 first, as card 0 has the shared expert), with the rows of every pick swapped so both cards sum
-  all of them in the same order. Everything is bit for bit two cards' answer. Writing without drafts goes from 69 to 84
+  all of them in the same order. Prompts run on four stages, each card half of its pair's layers; before the next pass
+  that needs both, each card sends the other the states of its half (`sync_pairs`), so prompts read as fast as on four
+  cards. Everything is bit for bit what two (and four) cards answer. Writing without drafts goes from 69 to 84
   tokens/s; with drafts it is even with four cards, because windows have more of the small kernels both cards run whole,
   and half of a product with few row groups (16 blocks of ssm_out's half) is not half the time.
 - **Not tried:** splitting the hyper-connections' products, which needs the 8192-wide residual split too; splitting the

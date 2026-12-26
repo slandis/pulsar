@@ -60,7 +60,9 @@ The server has `/v1/chat/completions` (streaming, reasoning, tool calls), `/v1/c
   head) and half of the experts: a single token's by rows, a window's by expert. Each card stores its half straight into
   the other's uncached memory and raises a flag a block there; a small kernel waits for the other's flags and copies its
   half in (`kernels/pair.h`). Every value is made as one card makes it, so the answers are bit for bit those of two
-  cards. Prompts are not split, and read at two cards' speed.
+  cards. Prompts are read on four stages, each card half of its pair's layers, as four cards read them; before the next
+  pass that needs both, each card sends the other the states its half left (the recurrent and engram layers' and the
+  attention caches' rows of those tokens), a few ms after a long prompt.
 - With `--parallel` above 1, each request has its own caches and their passes follow each other through the cards, so that the
   cards work on different requests at the same time; a pass still holds one request's tokens only. Answers are the same as
   alone, but for the rounding of prompts read in smaller steps (below). Memory for every request is set aside at the start, which can shorten the default context. The experts are not
@@ -255,8 +257,9 @@ Two pairs (`--pairs`, 2026-12-26), against the four cards above, the new draft l
 
 A single token takes 12.2 ms against 14.6, a window of 4 tokens 20.5 against 20.2 and one of 8 31.0 against 28.4: the
 small kernels both cards of a pair run whole weigh more in a window. Half a product is not half the time either, as half
-of a 2048-row product is only 16 blocks for 64 compute units. Reading is slower, with two stages instead of four: 949,
-1585 and 1732 tokens/s after 128, 1024 and 4096 tokens, against 1151, 2366 and 3066.
+of a 2048-row product is only 16 blocks for 64 compute units. Reading is as fast as on four cards: 1156, 2342, 3040 and
+3415 tokens/s for prompts of 128, 1024, 4096 and 16384 tokens, against 1152, 2349, 3041 and 3390 (`--split-from 0`);
+writing after 16384 tokens 74.8 against 63.1. The answers are bit for bit those of four cards with `--split-from 0`.
 
 ### Qwen3.8-Flash-Next
 

@@ -126,6 +126,18 @@ result), and exchanges the halves inside long-running kernels through flags in t
   tokens/s between runs. Left on a token: the split mixer products (37 us each), the hyper-connections' products, which
   both cards make whole (splitting them means splitting the 8192-wide residual), and the swaps (some 10 us a launch
   with events).
+- Two pairs, prompts on four stages (branch `pairs-read`, 2026-12-26): a prompt pass (16-token blocks) runs as on four
+  cards, card 0 the first half of pair 0's layers, card 1 the second (`Card::forward`'s `half`; card 1 now has an
+  inbox too), and chunks are sized for four stages again. `pair_dirty` keeps the tokens read so; before the next pass
+  of both cards of a pair, and before a snapshot is saved, `sync_pairs` has each card send the other its half's
+  recurrent states (s, both conv and both inp buffers), the engram layer's past inputs (`hist`) and the attention
+  caches' rows of those tokens (rounded out to 4, as `copy_start`), and the other's stream waits for it. The draft layer
+  now runs on the last card only: card 2 has it too, as card 3's twin, and on four stages it took the place of the
+  residual card 2 hands on. Without `hist` the twins drifted apart and then hung in `pair_rows`, as they no longer
+  dealt out the same experts. `compare --paths-only --lengths 66` with and without the draft layer as `--gpus all
+  --split-from 0` in every number (same chunks). Reading 1156 / 2342 / 3040 / 3415 tokens/s for 128 / 1024 / 4096 /
+  16384 tokens against 1152 / 2349 / 3041 / 3390 there (before: 949 / 1585 / 1732); writing without drafts 82.0 / 81.3
+  / 75.8 / 74.8 against 66.3 / 67.8 / 63.9 / 63.1; with drafts 112.6 new, 165.6 repeating, 223.0 numbered.
 - Smaller ones: copying that goes on after a break with 2 matching tokens, and carries a renamed word into later copies; a
   layer's router, experts and sum in one kernel; HIP graphs (1 to 2%); several requests' tokens in one pass, for serving.
 - Taken: the updated draft layer for Qwen4, and copying that also searches the prompt without its line numbers (README).
