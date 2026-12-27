@@ -158,6 +158,16 @@ result), and exchanges the halves inside long-running kernels through flags in t
   decoding is half of a job, so some 4% of reading (the experts are some 36% of it), nothing on writing. Not worth it:
   `moe_gu16` and `moe_down16` hold a job's 16 inputs in 64 scalar registers, and two sets sharing a decode would need
   128 of gfx900's 102, so the inner loop would have to be rebuilt.
+- Fusing the small prompt kernels (2026-12-26), tried and dropped. Reading 4096 tokens on four cards is some 1000 us of
+  kernels a token (events): `to_half` 3.0% (3376 launches, some 5 a layer and chunk), `hc_combine_16` 3.1%,
+  `copy_words` (the residual through host memory) 1.7%, `hc_lo` 1.6%; `hc_mix` 4.1% is a product. Tried: `hc_mix`
+  leaves `mixed` also in halves as `to_half` would (bit for bit, `compare` unchanged), so the mixer's input products and
+  the router go straight to `mm_half`; `hc_lo` then needs buffers of its own. 1280 fewer `to_half` launches, but those
+  were the cheap ones (2048 columns): `to_half` 29.8 -> 24.9 us a token, `hc_mix` 41.3 -> 47.5 with wave 0 making the
+  halves (16 maxima over the lanes) and 44.6 with each wave 4 tokens. Net some 1.6 us of 1000; bench 1571 / 2474 / 2986
+  to 3073 / 3428 tokens/s for 256 / 1024 / 4096 / 16384 against 1569 / 2472 / 3073 / 3406: noise. Prompt kernels are
+  queued well ahead and stream memory back to back, so a fusion saves a launch but not the traffic. The `to_half` left
+  are `xr`'s (8192 columns), which in `hc_combine` would add some 25% to what it writes.
 - Smaller ones: copying that goes on after a break with 2 matching tokens, and carries a renamed word into later copies; a
   layer's router, experts and sum in one kernel; HIP graphs (1 to 2%); several requests' tokens in one pass, for serving.
 - Taken: the updated draft layer for Qwen4, and copying that also searches the prompt without its line numbers (README).
