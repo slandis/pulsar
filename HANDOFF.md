@@ -168,6 +168,17 @@ result), and exchanges the halves inside long-running kernels through flags in t
   to 3073 / 3428 tokens/s for 256 / 1024 / 4096 / 16384 against 1569 / 2472 / 3073 / 3406: noise. Prompt kernels are
   queued well ahead and stream memory back to back, so a fusion saves a launch but not the traffic. The `to_half` left
   are `xr`'s (8192 columns), which in `hc_combine` would add some 25% to what it writes.
+- Bigger tiles for the prompt products (2026-12-26), tried and dropped. `mh_8_4` (Q8_0 in halves) is a third of
+  reading: some 3.4 GFLOP a token in 315 us, some 10.8 TFLOP/s while it runs, 44% of gfx900's packed 16-bit peak.
+  `mh2` (two token blocks a block: a wave decodes 8 weights, then takes them through block A's inputs and block B's in
+  the same scalar registers, every sum in the same order, bit for bit) halves the decoding and the weights' reads, and
+  was no faster: `mh2_8_4` 412.9 us a launch against 403.7, `mh2_0_4` 142 against 85; reading 1407 / 2361 / 3055 /
+  3425 tokens/s for 256 / 1024 / 4096 / 16384 against 1573 / 2480 / some 3040 / 3421 (fewer blocks, and 76 VGPRs, 3
+  waves a SIMD against 4). So these products are bound neither by decoding nor by the weights, but by latency, likely
+  the wait for the scalar loads of the inputs every 8 columns. Occupancy helps a little: `mh`'s cross-wave sum in two
+  halves of 8 tokens (8 KB of LDS instead of 16, 5 waves a SIMD instead of 4, the sums in the same order) read 3087 /
+  3427 against some 3040 / 3420 (1.5% at 4096, nothing clear elsewhere): not kept. Next to try, if anything: the
+  inputs staged in LDS so that their loads can be issued ahead, a larger rewrite of the loop.
 - Smaller ones: copying that goes on after a break with 2 matching tokens, and carries a renamed word into later copies; a
   layer's router, experts and sum in one kernel; HIP graphs (1 to 2%); several requests' tokens in one pass, for serving.
 - Taken: the updated draft layer for Qwen4, and copying that also searches the prompt without its line numbers (README).
