@@ -16,7 +16,7 @@ const F: usize = 4; // bytes of an f32
 const INBOX: usize = 2; // chunks of one conversation that can wait between two cards
 const FEED: usize = 3; // chunks of host input in flight
 const ATTN_PARTS: usize = 16;
-const CHUNK_ROOT: f32 = 32.0; // tokens: see `chunk_for`
+const CHUNK_ROOT: f32 = 48.0; // tokens: see `chunk_for`; 32 read 1024 tokens 5% slower, 64 256 tokens 4% (2026-12-26)
 const CHUNK_ROOT_HOMED: f32 = 80.0; // where experts are copied from system RAM: larger chunks share more copies
 const MTP_FEED: usize = 6; // the same for the draft layer, whose card runs behind the first
 
@@ -1044,9 +1044,10 @@ impl Engine {
             }
             let cards = &self.cards;
             if stride == 2 {
-                cards[i].forward(Some(&cards[i + 1]), None, t, tb, pos, mode, flip, tail, want, tapped, None)?;
+                cards[i].forward(Some(&cards[i + 1]), None, &cards[i].tap, t, tb, pos, mode, flip, tail, want, tapped, None)?;
             } else if four {
-                cards[i].forward(None, Some(i % 2), t, tb, pos, mode, flip, tail, want, tapped, None)?;
+                // recorded with the pair's first card, as the pair's passes are, so that a layer's records keep their order
+                cards[i].forward(None, Some(i % 2), &cards[i & !1].tap, t, tb, pos, mode, flip, tail, want, tapped, None)?;
             } else {
                 let c = &cards[i];
                 let others = || cards.iter().enumerate().filter(|(k, _)| *k != i).collect();
@@ -1056,7 +1057,7 @@ impl Engine {
                     (_, Some(w)) if split && tb == 1 => Some(Team { x: None, crew: Some(w), cards: n, home: i, me: Some(c), others: others() }),
                     _ => None,
                 };
-                c.forward(None, None, t, tb, pos, mode, flip, tail, want, tapped, team.as_ref())?;
+                c.forward(None, None, &c.tap, t, tb, pos, mode, flip, tail, want, tapped, team.as_ref())?;
             }
             for j in group {
                 self.hand_on(f, j, stride)?;
@@ -1483,7 +1484,8 @@ impl Card {
     /// `twin`: the other card of this card's pair, which runs the same layers a layer behind, so that neither waits long for
     /// the other's half of a product.
     /// `half`: a prompt on four stages, this card the first (0) or second (1) half of its layers; the head is the second's.
-    fn forward(&self, twin: Option<&Card>, half: Option<usize>, t: usize, tb: usize, pos: usize, mut mode: i32, flip: usize, tail: Tail, want: Want, tapped: bool, team: Option<&Team>) -> Result<()> {
+    /// `log`: where the experts' steps are recorded, when they are (`Engine::tap`).
+    fn forward(&self, twin: Option<&Card>, half: Option<usize>, log: &RefCell<Option<Vec<MoeTap>>>, t: usize, tb: usize, pos: usize, mut mode: i32, flip: usize, tail: Tail, want: Want, tapped: bool, team: Option<&Team>) -> Result<()> {
         let taps = self.taps.as_ref().filter(|_| tapped);
         // single tokens and windows are split, not prompts
         fn pass(c: &Card, t: usize, tb: usize, pos: usize, split: bool) -> Pass<'_> {
@@ -1508,7 +1510,7 @@ impl Card {
                 q.layer(&c.layers[j], &c.caches[j], mode, c.ple.as_ref(), flip, tail, None, None)?;
             }
             mode = 1;
-            if let Some(tap) = self.tap.borrow_mut().as_mut() {
+            if let Some(tap) = log.borrow_mut().as_mut() {
                 self.gpu.bind()?;
                 p.record_moe(l.index, &l.moe, tap)?;
             }

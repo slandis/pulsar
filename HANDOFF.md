@@ -138,6 +138,15 @@ result), and exchanges the halves inside long-running kernels through flags in t
   --split-from 0` in every number (same chunks). Reading 1156 / 2342 / 3040 / 3415 tokens/s for 128 / 1024 / 4096 /
   16384 tokens against 1152 / 2349 / 3041 / 3390 there (before: 949 / 1585 / 1732); writing without drafts 82.0 / 81.3
   / 75.8 / 74.8 against 66.3 / 67.8 / 63.9 / 63.1; with drafts 112.6 new, 165.6 repeating, 223.0 numbered.
+- Chunk sweep (branch `chunk-sweep`, 2026-12-26), four cards, Qwen4: `chunk_for` takes sqrt(root n / 3) tokens a chunk,
+  at most `--chunk`. Root 48 instead of 32: 1569 / 2011 / 2472 / 2858 / 3073 / 3272 / 3406 tokens/s read for 256 / 512 /
+  1024 / 2048 / 4096 / 8192 / 16384 tokens against 1567 / 1959 / 2349 / 2811 / 3003 / 3172 / 3430 (2 to 3 runs each; runs
+  of one setting differ by some 1%). 8, 16, 64, 128 and 256 worse somewhere and better nowhere (64: 256 tokens 4% slower).
+  `--chunk` 1024 or 2048 level or 1 to 4% slower at 16384 and 32768 tokens: 512 stays. Flash-Next's root (80) not swept.
+  The new chunks made `compare` fail with `--pairs` ("windows do not predict", layer 11 just after a save and resume):
+  not the engine (the windows' figures were those of four cards) but its records of the experts, which a pair's second
+  card kept on itself on four stages, so a layer's records went out of order; they now go with the pair's first card.
+  Pairs still as `--split-from 0` in every number.
 - Smaller ones: copying that goes on after a break with 2 matching tokens, and carries a renamed word into later copies; a
   layer's router, experts and sum in one kernel; HIP graphs (1 to 2%); several requests' tokens in one pass, for serving.
 - Taken: the updated draft layer for Qwen4, and copying that also searches the prompt without its line numbers (README).
