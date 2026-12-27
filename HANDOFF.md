@@ -147,6 +147,17 @@ result), and exchanges the halves inside long-running kernels through flags in t
   not the engine (the windows' figures were those of four cards) but its records of the experts, which a pair's second
   card kept on itself on four stages, so a layer's records went out of order; they now go with the pair's first card.
   Pairs still as `--split-from 0` in every number.
+- Bigger expert jobs for prompts (2026-12-26), counted, not built: `moe_jobs` gives an expert a job of up to 16 of a
+  chunk's picks, and each job reads and decodes the expert's weights. Counted on four cards in 256-token chunks (a
+  4096-token prompt at root 48): on real text (README, ARCHITECTURE, src/engine.rs, kernels/engine.hip through `pulsar
+  score --before 4096`; 10240 layer-chunks) 2048 picks a layer and chunk go to 147 different experts in 227 jobs, 176.5
+  with jobs of up to 32; 49% of the picks come after their expert's 16th, 71 experts have 1 to 4 picks and 24 have 5
+  to 8, and one expert is picked by all 256 tokens in every chunk. On bench's made-up ids routing is narrower: 96
+  experts, 193 jobs (137 of 32), 67% past the 16th. Jobs of one expert run back to back, so the second likely finds the
+  weights in the 4 MB L2; jobs of 32 would mostly save decoding the weights again, some 10% of the expert kernels if
+  decoding is half of a job, so some 4% of reading (the experts are some 36% of it), nothing on writing. Not worth it:
+  `moe_gu16` and `moe_down16` hold a job's 16 inputs in 64 scalar registers, and two sets sharing a decode would need
+  128 of gfx900's 102, so the inner loop would have to be rebuilt.
 - Smaller ones: copying that goes on after a break with 2 matching tokens, and carries a renamed word into later copies; a
   layer's router, experts and sum in one kernel; HIP graphs (1 to 2%); several requests' tokens in one pass, for serving.
 - Taken: the updated draft layer for Qwen4, and copying that also searches the prompt without its line numbers (README).
