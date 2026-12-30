@@ -179,7 +179,7 @@ result), and exchanges the halves inside long-running kernels through flags in t
   halves of 8 tokens (8 KB of LDS instead of 16, 5 waves a SIMD instead of 4, the sums in the same order) read 3087 /
   3427 against some 3040 / 3420 (1.5% at 4096, nothing clear elsewhere): not kept. Next to try, if anything: the
   inputs staged in LDS so that their loads can be issued ahead, a larger rewrite of the loop.
-- A single token's hyper-connection step (2026-12-29, branch `hc-token`), three cards, Qwen4. With `PULSAR_EVENTS` a
+- A single token's hyper-connection step (2026-12-29, on main), three cards, Qwen4. With `PULSAR_EVENTS` a
   token's 81 steps were `hc_combine` 9.9 us, the down product (320 x 8192, 2.8 MB) 19.3 and `hc_up_8_1` (2.2 MB) 20.4.
   Kept: `hc_up` on two waves a stream for one token as for windows (`hc_halves`), and `hc_step_8_1`, the combine, the
   down product and `hc_up` in one launch of 32 blocks with two grid barriers (`grid_bar`: a count that only grows; all
