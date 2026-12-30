@@ -1,6 +1,6 @@
 # Handoff: pulsar
 
-State on 2026-12-26: `main` holds all work, including the four-card figures and `--pairs` (two pairs of cards). `wide-gu`'s gate | up kernel is on branch `experts`. The README has the design, options and all speeds; this has what it does not.
+State on 2026-12-29: `main` holds all work, including the four-card figures, `--pairs` (two pairs of cards) and the single-token hyper-connection and expert kernels. Muse-Glimmer is on its own branch, `glimmer`, not merged. The README has the design, options and all speeds; this has what it does not.
 
 ## What it is
 
@@ -194,7 +194,7 @@ result), and exchanges the halves inside long-running kernels through flags in t
   down product (22.1 us alone, but writing 0.5 tokens/s slower) and the down weights during the combine (26.2 us; touching
   a word of every 64 bytes takes as long as reading them all). What is left is memory latency: bursts of 2 to 3 MB come
   at some 250 to 280 GB/s, so these steps are near their floor.
-- A single token's experts (2026-12-29, branch `experts`), three cards, Qwen4. Timed alone on the model's own experts
+- A single token's experts (2026-12-29, on main), three cards, Qwen4. Timed alone on the model's own experts
   (500 launches back to back; the trial timing is not kept): `moe_gu1` 41.4 us for Q4_K | Q8_0 (11.7 MB, some 285 GB/s),
   47.4 for Q5_K; `moe_down1` some 29.5 for Q5_K and Q6_K. Kept: `moe_guq` (`kernels/wide.h`, from branch `wide-gu`), each
   row group's gate | up over two blocks, 40.0 and 45.1 us; and `moe_down2`, the down rows over two blocks a row group
