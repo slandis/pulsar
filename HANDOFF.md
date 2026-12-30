@@ -1,6 +1,6 @@
 # Handoff: pulsar
 
-State on 2026-12-26: `main` holds all work, including the four-card figures and `--pairs` (two pairs of cards). Only `wide-gu` is left unmerged. The README has the design, options and all speeds; this has what it does not.
+State on 2026-12-26: `main` holds all work, including the four-card figures and `--pairs` (two pairs of cards). `wide-gu`'s gate | up kernel is on branch `experts`. The README has the design, options and all speeds; this has what it does not.
 
 ## What it is
 
@@ -73,7 +73,7 @@ result), and exchanges the halves inside long-running kernels through flags in t
   experts are some 3.7 of the 18.1 ms a token takes timed with events, so even a perfect split would give some 85 tokens/s.
   To gain, a card would have to spread its quarter over some 72 blocks again (more waves a row group, fewer columns each),
   which changes the order of the sums (one fma chain a row), so no longer bit for bit; the same could help the one-card
-  gate | up kernels (branch `wide-gu`, not merged). The stage-0 estimate is therefore wrong for one token. One bench run hung (a card at 100 %, the others idle) and 8 runs after it did not; cause
+  gate | up kernels (now `moe_guq`, see "A single token's experts" below). The stage-0 estimate is therefore wrong for one token. One bench run hung (a card at 100 %, the others idle) and 8 runs after it did not; cause
   not found, so `--rows` stays experimental. It cannot run under PULSAR_PROFILE, which waits after each launch.
 - `PULSAR_EVENTS=1` (src/hip.rs): every launch on a card's main stream is timed between two events, by kernel and card,
   with nothing waiting, so kernels that wait for other cards can be timed; `Gpu::tag` adds a label (`moe_rows` tags " home"
@@ -194,6 +194,20 @@ result), and exchanges the halves inside long-running kernels through flags in t
   down product (22.1 us alone, but writing 0.5 tokens/s slower) and the down weights during the combine (26.2 us; touching
   a word of every 64 bytes takes as long as reading them all). What is left is memory latency: bursts of 2 to 3 MB come
   at some 250 to 280 GB/s, so these steps are near their floor.
+- A single token's experts (2026-12-29, branch `experts`), three cards, Qwen4. Timed alone on the model's own experts
+  (500 launches back to back; the trial timing is not kept): `moe_gu1` 41.4 us for Q4_K | Q8_0 (11.7 MB, some 285 GB/s),
+  47.4 for Q5_K; `moe_down1` some 29.5 for Q5_K and Q6_K. Kept: `moe_guq` (`kernels/wide.h`, from branch `wide-gu`), each
+  row group's gate | up over two blocks, 40.0 and 45.1 us; and `moe_down2`, the down rows over two blocks a row group
+  (`moe_down1` had 32 blocks for 64 compute units), 23.9 us for Q5_K and 26.1 for Q6_K (some 290 to 307 GB/s), the
+  second block of a pair adding the two halves. Writing 128 / 1024 / 4096: 71.4 / 69.6 / 65.6 against 70.3 / 68.6 / 64.5
+  (two rounds each; `moe_down2` alone some 1%); reading the same; Flash-Next (which takes `moe_down2` but not `moe_guq`)
+  the same. The sums come in another order: `verify` now checks Qwen4's experts too (3.8e-7 to 5.2e-7 from scalar sums
+  against 5.0e-7 to 7.4e-7 before), and in `compare --paths-only --lengths 66` windows and single steps part at a near
+  tie between experts at token 574 of 1036 (21 other best tokens after it; all 20545 steps with inputs as good as equal
+  agree). Dropped: the loads of 256 columns issued at once in `unpack256` for the K types (72 VGPRs, writing 66.7
+  against 70.8) and a cell ahead (47 VGPRs, 66.8; alone 44.5 us against 41.4, the same answers): these kernels are not
+  bound by the wait for memory. Without the shared expert (Q8_0, 2.2 MB) `moe_gu1` takes 32.5 us, so it goes with the
+  bytes, not with its slowest block.
 - Smaller ones: copying that goes on after a break with 2 matching tokens, and carries a renamed word into later copies; a
   layer's router, experts and sum in one kernel; HIP graphs (1 to 2%); several requests' tokens in one pass, for serving.
 - Taken: the updated draft layer for Qwen4, and copying that also searches the prompt without its line numbers (README).

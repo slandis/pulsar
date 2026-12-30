@@ -81,6 +81,11 @@ struct Scratch {
     hc_p: Buf,
     /// hc_step's barrier count (kernels/engine.hip `grid_bar`): only grows
     bar: Buf,
+    /// kernels/wide.h: moe_guq's parts, then its counts, which start at 0 (GUQ_WORDS)
+    guq: Buf,
+    /// moe_down2's two halves of y, and its counts a row group (they only grow, by 2 a launch)
+    down_half: Buf,
+    down_cnt: Buf,
     /// the products with the rows of `inject`, and with those of beta and alpha, where they are matrices of their own
     hc_i: Buf,
     ba: Buf,
@@ -1342,6 +1347,9 @@ impl Card {
             ssq: f(8)?,
             hc_p: f(4 * 320)?,
             bar: g.zeros(256)?,
+            guq: g.zeros((geo().topk + 1) * geo().ff / 64 * (2 * 2 * 64 + 1) * F)?,
+            down_half: g.alloc(2 * geo().n * F)?,
+            down_cnt: g.zeros(geo().n / 64 * 4)?,
             hc_i: f(4 * 64)?,
             ba: f((2 * z.vheads).next_multiple_of(64))?,
             inj: f(4)?,
@@ -1884,8 +1892,13 @@ impl Pass<'_> {
         if let Some(p) = self.pair {
             return self.moe_pair1(w, p, sel);
         }
-        launch!(self.g, &format!("moe_gu1_{}_{}", w.gate.ty, w.sh_gu.ty), (picks * frg, 1), gub; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, sh_up, sel, &s.mixed, &s.moe_h)?;
-        launch!(self.g, &format!("moe_down1_{}_{}", w.down.ty, w.sh_down.ty), (ng, 1), 64 * picks; &w.down.buf, &w.sh_down.buf, sel, &s.wsel, &s.moe_h, &s.y)
+        if geo().flash {
+            launch!(self.g, &format!("moe_gu1_{}_{}", w.gate.ty, w.sh_gu.ty), (picks * frg, 1), gub; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, sh_up, sel, &s.mixed, &s.moe_h)?;
+        } else {
+            // kernels/wide.h: each row group's columns over two blocks
+            launch!(self.g, &format!("moe_guq_{}_{}", w.gate.ty, w.sh_gu.ty), (picks * frg * 2, 1), gub; &w.gate.buf, &w.up.buf, &w.sh_gu.buf, sh_up, sel, &s.mixed, &s.moe_h, &s.guq)?;
+        }
+        launch!(self.g, &format!("moe_down2_{}_{}", w.down.ty, w.sh_down.ty), (2 * ng, 1), 64 * picks; &w.down.buf, &w.sh_down.buf, sel, &s.wsel, &s.moe_h, &s.y, &s.down_half, &s.down_cnt)
     }
     /// A window's experts on a pair: each card the picks of half the experts, then the two swap what they made
     /// (kernels/pair.h); y bit for bit as one card makes it.

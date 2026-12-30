@@ -109,7 +109,7 @@ pub fn kernels(g: &Gguf, gpu: &Gpu) -> Result<()> {
         }
     }
     ensure!(seen.iter().any(|s| s.0 == Ty::Q8_0), "nothing was checked");
-    if geo().flash { experts(g, gpu) } else { Ok(()) }
+    experts(g, gpu)
 }
 
 /// The kernels of the experts against scalar sums over the GGUF's rows: one token, and 16 tokens in 16 bits. Every pair of types
@@ -163,8 +163,14 @@ fn experts(g: &Gguf, gpu: &Gpu) -> Result<()> {
         let (dsel, dx, dws) = (gpu.upload(&sel)?, gpu.upload(&x)?, gpu.upload(&ws)?);
         let (dh, dy) = (gpu.alloc(h.len() * 4)?, gpu.alloc(n * 4)?);
         let (gu, down) = (format!("{}_{}", types[0] as i32, types[3] as i32), format!("{}_{}", types[2] as i32, types[5] as i32));
-        launch!(gpu, &format!("moe_gu1_{gu}"), ((k + 1) * ff / 64, 1), n / 4; &w[0], &w[1], &w[3], &w[4], &dsel, &dx, &dh)?;
-        launch!(gpu, &format!("moe_down1_{down}"), (n / 64, 1), 64 * (k + 1); &w[2], &w[5], &dsel, &dws, &dh, &dy)?;
+        // as the engine runs them (src/engine.rs `moe_few`); moe_down2's counts and moe_guq's start at 0
+        let (half, cnt, guq) = (gpu.alloc(2 * n * 4)?, gpu.zeros(n / 64 * 4)?, gpu.zeros((k + 1) * ff / 64 * (2 * 2 * 64 + 1) * 4)?);
+        if z.flash {
+            launch!(gpu, &format!("moe_gu1_{gu}"), ((k + 1) * ff / 64, 1), n / 4; &w[0], &w[1], &w[3], &w[4], &dsel, &dx, &dh)?;
+        } else {
+            launch!(gpu, &format!("moe_guq_{gu}"), ((k + 1) * ff / 64 * 2, 1), n / 4; &w[0], &w[1], &w[3], &w[4], &dsel, &dx, &dh, &guq)?;
+        }
+        launch!(gpu, &format!("moe_down2_{down}"), (n / 32, 1), 64 * (k + 1); &w[2], &w[5], &dsel, &dws, &dh, &dy, &half, &cnt)?;
         let (mut gh, mut gy) = (vec![0f32; h.len()], vec![0f32; n]);
         gpu.get(&mut gh, dh.ptr)?;
         gpu.get(&mut gy, dy.ptr)?;

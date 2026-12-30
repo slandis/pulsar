@@ -912,6 +912,37 @@ INL void moe_down_body(const u32* Dn, const u32* sD, const int* sel, const float
         if (far) far[rg * 64 + l] = s;
     }
 }
+// moe_down_body's work over twice the blocks, so that all 64 compute units read: (NG * 2) of 64 * PICKS, block 2 rg + c the
+// columns c FF / 2 .. of every pick. Each writes its sum to half[c]; the second of the two to finish adds half[0] + half[1]
+// into y. cnt[rg] goes up by 2 a launch.
+template <int TY, int TS>
+INL void moe_down2_body(const u32* Dn, const u32* sD, const int* sel, const float* ws, const float* h, float* y, float* half,
+                        unsigned* cnt) {
+    const int rg = blockIdx.x >> 1, c = blockIdx.x & 1, w = wave(), l = lane();
+    __shared__ float part[PICKS][64];
+    __shared__ bool last;
+    cfloat* xs = K(h) + (size_t) w * FF + c * (FF / 2);
+    float a;
+    if (w < TOPK) a = row_sum<TY, FRG / 2>(Dn + (((size_t) K(sel)[w] * NG + rg) * down_words<TY>() + c * (down_words<TY>() / 2)) * 64 + l, xs, nullptr);
+    else a = row_sum<TS, FRG / 2>(sD + ((size_t) rg * down_words<TS>() + c * (down_words<TS>() / 2)) * 64 + l, xs, nullptr);
+    part[w][l] = a * K(ws)[w];
+    __syncthreads();
+    if (w == 0) {
+        float s = part[0][l];
+#pragma unroll
+        for (int k = 1; k < PICKS; ++k) s += part[k][l];
+        half[c * N + rg * 64 + l] = s;
+        __threadfence();
+        if (l == 0) last = atomicAdd(cnt + rg, 1u) & 1u;
+    }
+    __syncthreads();
+    if (w == 0 && last) {
+        __threadfence();
+        // the other block's half is in L2, not in this unit's L1
+        auto get = [&](int i) { return __int_as_float(__hip_atomic_load((int*) half + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)); };
+        y[rg * 64 + l] = get(rg * 64 + l) + get(N + rg * 64 + l);
+    }
+}
 // A window's T <= 8 tokens often want the same experts (35 different ones among the 64 picks of 8 tokens), so there a
 // weight is read once for up to 4 tokens. Job i < TOPK T belongs to pick i (token * TOPK + rank) and does the picks of the same
 // expert from i on; it is empty when an earlier job has pick i. Jobs TOPK T + j: the shared expert for tokens 4 j to 4 j + 3.
@@ -1008,9 +1039,10 @@ KERNEL __launch_bounds__(64) moe_sumw(const float* __restrict__ jy, const float*
                                                        float* jy, int T) {                                             \
         moe_downw_body<TY, TS>(Dn, sD, sel, h, jy, T);                                                                 \
     }                                                                                                                  \
-    KERNEL __launch_bounds__(64 * PICKS) moe_down1_##TY##_##TS(const u32* Dn, const u32* sD, const int* sel,            \
-                                                              const float* ws, const float* h, float* y) {             \
-        moe_down_body<TY, TS>(Dn, sD, sel, ws, h, y);                                                                  \
+    KERNEL __launch_bounds__(64 * PICKS) moe_down2_##TY##_##TS(const u32* Dn, const u32* sD, const int* sel,            \
+                                                              const float* ws, const float* h, float* y, float* half,  \
+                                                              unsigned* cnt) {                                         \
+        moe_down2_body<TY, TS>(Dn, sD, sel, ws, h, y, half, cnt);                                                      \
     }
 #ifdef FLASH
 // the types in Unsloth's UD-IQ4_XS and in the draft layer's Q4_K_M and Q8_0
@@ -1220,5 +1252,6 @@ TBS(F)
 #else
 #include "share.h"
 #include "rows.h"
+#include "wide.h"
 #include "pair.h"
 #endif

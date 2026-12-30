@@ -135,8 +135,9 @@ kernels. Each card then reads half the weights of every token. Three attempts he
   bit the one-card answer, but no faster (69.9 against 70.5 tokens/s). A quarter of the rows still costs a wave about 10
   us per column block. Posting the token, waiting for the others' rows and gathering the results add back about what was
   saved. For one token, a split pays only where it shortens each wave's chain of column blocks, or where a product has
-  blocks to spare. (`kernels/wide.h` on branch `wide-gu` shortens the chain on one card, with each wave reading one
-  column block instead of two: about 1%, 71.4 against 70.5; not merged.)
+  blocks to spare. (`kernels/wide.h`, `moe_guq`, shortens the chain on one card, with each wave reading one
+  column block instead of two, and `moe_down2` reads a token's down rows on all 64 compute units instead of 32: 1.6%
+  together on three cards.)
 - **Two pairs** (`--pairs`, `kernels/pair.h`): the pipeline of two cards, each stage held by a pair of cards. The two cards
   of a pair run the same passes, interleaved layer by layer by the host so neither waits long. Each makes half the row
   groups of the large products (and of a single token's head) and stores them straight into the other card's uncached
