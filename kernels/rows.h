@@ -1,5 +1,5 @@
 // One token's experts on all P cards at once, each card a 1/P of every expert's rows (stage 1 of a layer split,
-// HANDOFF.md). Card k holds row groups k * FRG / P .. of each expert's gate and up (and of the shared expert's), and row
+// ARCHITECTURE.md). Card k holds row groups k * FRG / P .. of each expert's gate and up (and of the shared expert's), and row
 // groups k * NG / P .. of each down. Two kernels a card a layer:
 //   moe_gup: on the layer's card (`home`) block 0 first posts the token, its picks and their weights to the others; on the
 //     others every block waits for them. Each block posts its 64 rows of h to every card.

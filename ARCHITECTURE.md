@@ -1,7 +1,7 @@
 # Architecture
 
-How pulsar works, and why it is shaped this way. The README has the options and every measurement; HANDOFF.md has the open
-work. Here "reading" means taking in a prompt (prefill) and "writing" means making tokens one after another (decode).
+How pulsar works, and why it is shaped this way. The README has the options and every measurement. Here "reading"
+means taking in a prompt (prefill) and "writing" means making tokens one after another (decode).
 
 ## The model
 
@@ -70,7 +70,7 @@ possible. The first card also does the engram and embeddings, and the last one t
   the host hands out a token in about 2 ms and then waits about 12.
 - **Memory the cards can reach must not move.** The engine sets its own NUMA policy and `HSA_USERPTR_FOR_PAGED_MEM=0`.
   Without them the kernel moving pages stops every queue for up to seconds.
-- **Card to card**, measured with `handoff/tools/p2p.hip`: every card has peer access to all 16 GiB of every other. Copies
+- **Card to card**, measured with a small peer-to-peer probe: every card has peer access to all 16 GiB of every other. Copies
   run at about 8 GB/s each way. A flag passed between kernels on two cards takes 3.7 us a round trip.
 
 ### Reading: why it scales with cards
@@ -125,11 +125,11 @@ repeating text, against 68 without drafts.
 
 ### The layer split
 
-Another gfx900 engine (`~/ruby-gfx900`) writes Qwen4 at 113 tokens/s without drafts on two MI25s. It does this by cutting
+Another gfx900 engine, ruby-gfx900, writes Qwen4 at 113 tokens/s without drafts on two MI25s. It does this by cutting
 every matrix, experts included, by rows over both cards, and exchanging the halves through flags inside long-running
-kernels. Each card then reads half the weights of every token. Three attempts here, in order (HANDOFF.md has the details):
+kernels. Each card then reads half the weights of every token. Three attempts here, in order:
 
-- **Stage 0** (`handoff/tools/gather.hip`): four cards gather a 2 KB vector inside one kernel in 7 us a round. From that,
+- **Stage 0**, a probe kernel: four cards gather a 2 KB vector inside one kernel in 7 us a round. From that,
   about 6.3 ms a token looked reachable, against 14.5.
 - **Stage 1** (`--rows`, `kernels/rows.h`, experimental): every expert's rows over all four cards. The output is bit for
   bit the one-card answer, but no faster (69.9 against 70.5 tokens/s). A quarter of the rows still costs a wave about 10

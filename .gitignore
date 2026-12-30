@@ -1,3 +1,11 @@
 /target
 *.log
 /ref
+# not ours
+session.dat
+session.dat~
+# working notes and measurement tools, kept locally only
+/HANDOFF.md
+/handoff/tools/
+/handoff/measure-out/long/inputs.json
+/handoff/measure-out/par/
