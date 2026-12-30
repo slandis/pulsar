@@ -144,24 +144,31 @@ TBS(F)
 // products of the 4 rows of hc_*_inject, IR rows a stream. Blocks (N / 64, token blocks) of 256 H: wave s takes stream s, 64 values of i; with H = 2 wave 4 + s takes the second half of
 // up's columns.
 constexpr int LC = LR / 64;   // times 64 columns of up
-template <int TY, int TB> INL constexpr int hc_halves() { return TY == Q8 && (TB == 4 || TB == 8) ? 2 : 1; }
-template <int TY, int TB>
+template <int TY, int TB> INL constexpr int hc_halves() { return TY == Q8 && (TB == 1 || TB == 4 || TB == 8) ? 2 : 1; }
+// SQ: parts of each stream's sum of squares in ssq (hc_combine: 2; hc_step_8_1: 8, added as hc_combine adds its waves')
+template <int TY, int TB, int SQ = 2>
 INL void hc_up_body(const u32* W, const float* P, const float* Pi, int IR, const float* xr, const float* ssq, float* mixed, float* inj,
                      float* rows) {
     constexpr int H = hc_halves<TY, TB>();
     const int g = blockIdx.x, tb = blockIdx.y, w = wave() & 3, half = wave() >> 2, l = lane();
     __shared__ float lo[LR][TB];
     __shared__ float part[4][64][TB];
-    cfloat* sq = K(ssq) + (size_t) tb * 8 * TB;
+    cfloat* sq = K(ssq) + (size_t) tb * HC * SQ * TB;
+    auto sum_sq = [&](int st, int t) __attribute__((always_inline)) {
+        float h[2] = {};
+#pragma unroll
+        for (int j = 0; j < SQ; ++j) h[j / (SQ / 2)] += sq[(SQ * st + j) * TB + t];
+        return h[0] + h[1];
+    };
     const float* p = P + (size_t) tb * HC * DROWS * TB;
     const float* pi = Pi + (size_t) tb * HC * IR * TB;
     float rs[HC][TB], mine[TB];   // mine: this wave's stream (rs[w] would put the array in memory)
 #pragma unroll
-    for (int t = 0; t < TB; ++t) mine[t] = rsq((sq[2 * w * TB + t] + sq[(2 * w + 1) * TB + t]) * (1.f / N) + EPS);
+    for (int t = 0; t < TB; ++t) mine[t] = rsq(sum_sq(w, t) * (1.f / N) + EPS);
 #pragma unroll
     for (int s = 0; s < HC; ++s)
 #pragma unroll
-        for (int t = 0; t < TB; ++t) rs[s][t] = rsq((sq[2 * s * TB + t] + sq[(2 * s + 1) * TB + t]) * (1.f / N) + EPS);
+        for (int t = 0; t < TB; ++t) rs[s][t] = rsq(sum_sq(s, t) * (1.f / N) + EPS);
     for (int r = threadIdx.x; r < LR; r += 256 * H)
 #pragma unroll
         for (int t = 0; t < TB; ++t) {
@@ -229,6 +236,54 @@ INL void hc_up_body(const u32* W, const float* P, const float* Pi, int IR, const
 #endif
 FEW(F)
 #undef F
+
+#ifndef FLASH
+// Waits until all nb blocks of the launch have come here (they must all be resident at once: nb at most the compute
+// units). cnt only grows: a block's goal is the next multiple of nb after its own arrival.
+INL void grid_bar(unsigned* cnt, unsigned nb) {
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned goal = (atomicAdd(cnt, 1u) / nb + 1) * nb;
+        for (int spins = 0; (int) (__hip_atomic_load(cnt, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) - goal) < 0 && spins < (1 << 22); ++spins)
+            __builtin_amdgcn_s_sleep(1);
+    }
+    __syncthreads();
+}
+// A single token's hc_combine, the down product (mm_8_1_8, segs 4) and hc_up_8_1 in one launch, with grid barriers
+// between them instead of two kernel boundaries. Blocks N / 64 of 512; ssq in HC * 8 parts, a block's 256 channels each,
+// summed as hc_combine_1 sums them, so that the result is hc_combine_1's to the bit.
+// Only where inject is part of the down matrix (IR 320).
+constexpr int HCB = N / 64;
+KERNEL __launch_bounds__(512) hc_step_8_1(float* res, const float* y, float* inj, const float* norm, float* xr, float* ssq, int mode,
+                                          const u32* Wd, float* P, const u32* Wu, float* mixed, unsigned* cnt) {
+    static_assert(D / HCB == 256 && N % 256 == 0 && HCB * 64 == N);
+    const int b = blockIdx.x;
+    constexpr int DB = (DROWS / 64) * HC;   // the down product's blocks
+    if (threadIdx.x < 64) {   // the combine: wave 0 does what wave b % 4 of hc_combine_1's block b / 4 does, rounded alike
+        const int l = threadIdx.x, c0 = b * 256 + l, s = c0 / N;
+        const float f = mode == 0 ? 1.f : mode == 1 ? inj[s] : 0.f;
+        float sq = 0.f;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int c = c0 + e * 64;
+            const float m = norm[c], u = mode != 2 ? y[c % N] : 0.f;
+            float v = mode != 0 ? res[c] : 0.f;
+            if (mode != 2) v = mode == 0 ? u : v + u * f;
+            if (mode != 2) res[c] = v;
+            xr[c] = v * m;
+            sq += v * v;
+        }
+        sq = wsum(sq);
+        if (l == 0) ssq[b] = sq;
+    }
+    grid_bar(cnt, HCB);
+    // the down product: blocks (row group, stream) as mm's
+    if (b < DB) mm_body<Q8, 1, 8>(Wd, xr, P, N, HC, DROWS / 64);
+    grid_bar(cnt, HCB);
+    hc_up_body<Q8, 1, 8>(Wu, P, P + (DROWS - 64), DROWS, xr, ssq, mixed, inj, nullptr);
+}
+#endif
 
 // ================================================================ gated DeltaNet
 constexpr int HS = 128, VAL = VH * HS, CONV = 4096 + VAL;   // value channels; q | k | v channels, q and k with 16 heads

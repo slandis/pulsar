@@ -79,6 +79,8 @@ struct Scratch {
     xr: Buf,
     ssq: Buf,
     hc_p: Buf,
+    /// hc_step's barrier count (kernels/engine.hip `grid_bar`): only grows
+    bar: Buf,
     /// the products with the rows of `inject`, and with those of beta and alpha, where they are matrices of their own
     hc_i: Buf,
     ba: Buf,
@@ -1336,8 +1338,10 @@ impl Card {
         let sc = Scratch {
             res: f(geo().d)?,
             xr: f(geo().d)?,
+            // hc_step_8_1 writes a single token's in N / 64 parts: within a chunk's (at least 16) eight
             ssq: f(8)?,
             hc_p: f(4 * 320)?,
+            bar: g.zeros(256)?,
             hc_i: f(4 * 64)?,
             ba: f((2 * z.vheads).next_multiple_of(64))?,
             inj: f(4)?,
@@ -1608,8 +1612,7 @@ impl Pass<'_> {
             self.ple(w, ple.expect("the engram layer's card has its memory"), flip, tail)?;
             mode = 2;
         }
-        self.combine(&l.hc_mix, mode)?;
-        self.hc(&l.hc_mix)?;
+        self.combine_hc(&l.hc_mix, mode)?;
         if let Some((m, k)) = tap {
             let (name, from) = if dflash::shape().mean { ("df_tap_mean", &self.sc.res) } else { ("df_tap", &self.sc.mixed) };
             launch!(self.g, name, (geo().n / 64, self.tbs), 64; from, &m.x, self.tb, m.w.layers.len(), k)?;
@@ -1619,8 +1622,7 @@ impl Pass<'_> {
             (Mixer::Attn(w), Cache::Attn { k, v, idx_raw, idx_pool }) => self.attn(w, k, v, idx_raw, idx_pool)?,
             _ => unreachable!(),
         }
-        self.combine(&l.hc_ffn, 1)?;
-        self.hc(&l.hc_ffn)?;
+        self.combine_hc(&l.hc_ffn, 1)?;
         if self.tb == 16 { self.moe_many(&l.moe) } else { self.moe_few(&l.moe, l.index, team) }
     }
     /// y = m . x over the pass's tokens, the columns in `segs` separate products.
@@ -1711,6 +1713,15 @@ impl Pass<'_> {
     fn spec(&self) -> i32 {
         (self.tb == 4 || self.tb == 8) as i32
     }
+    /// `combine` and then `hc`; a single token's in one launch where it can (`hc_step`).
+    fn combine_hc(&self, w: &Hc, mode: i32) -> Result<()> {
+        if self.tb == 1 && self.tbs == 1 && !geo().flash && w.inject.is_none() && w.down.ty == 8 && w.up.ty == 8 {
+            let s = self.sc;
+            return launch!(self.g, "hc_step_8_1", (geo().n / 64, 1), 512; &s.res, &s.y, &s.inj, &w.norm, &s.xr, &s.ssq, mode, &w.down.buf, &s.hc_p, &w.up.buf, &s.mixed, &s.bar);
+        }
+        self.combine(w, mode)?;
+        self.hc(w)
+    }
     fn combine(&self, next: &Hc, mode: i32) -> Result<()> {
         let s = self.sc;
         launch!(self.g, &self.k("hc_combine"), (8, self.tbs), geo().n / 8; &s.res, &s.y, &s.inj, &next.norm, &s.xr, &s.ssq, mode)
@@ -1731,7 +1742,7 @@ impl Pass<'_> {
             launch!(self.g, "hc_lo", (self.tbs, 1), geo().lr; &s.hc_p, inj, rows, &s.ssq, &s.xh, &s.xs, &s.inj)?;
             return launch!(self.g, &format!("hc_mix_{}", w.up.ty), (self.tbs, geo().n / 64), 256; &w.up.buf, &s.xh, &s.xs, &s.xr, &s.ssq, &s.mixed);
         }
-        let block = if w.up.ty == 8 && self.spec() == 1 { 512 } else { 256 };
+        let block = if w.up.ty == 8 && (self.tb == 1 || self.spec() == 1) { 512 } else { 256 };
         launch!(self.g, &format!("hc_up_{}_{}", w.up.ty, self.tb), (geo().n / 64, self.tbs), block; &w.up.buf, &s.hc_p, inj, rows, &s.xr, &s.ssq, &s.mixed, &s.inj, &s.rows4)
     }
     fn gdn(&self, w: &Gdn, st: &Buf, conv: &[Buf; 2], inp: &[Buf; 2], flip: usize, tail: Tail) -> Result<()> {
@@ -1998,8 +2009,7 @@ impl Pass<'_> {
         launch!(self.g, &self.k("mtp_in"), (5, self.t), 64; &m.e, &s.res, self.tb, -1, &m.h0, &m.w.enorm, &m.w.hnorm, &m.x)?;
         self.mtp_last(m)?;
         self.mm_of(&m.w.eh, m.w.eh.groups, 1, 4 * self.tbs, m.x.ptr, s.res.ptr)?;
-        self.combine(&l.hc_mix, 2)?;
-        self.hc(&l.hc_mix)?;
+        self.combine_hc(&l.hc_mix, 2)?;
         let (Mixer::Attn(w), Cache::Attn { k, v, idx_raw, idx_pool }) = (&l.mixer, &m.cache) else { unreachable!() };
         self.attn_inputs(w, k, v, idx_raw, idx_pool)
     }

@@ -179,6 +179,21 @@ result), and exchanges the halves inside long-running kernels through flags in t
   halves of 8 tokens (8 KB of LDS instead of 16, 5 waves a SIMD instead of 4, the sums in the same order) read 3087 /
   3427 against some 3040 / 3420 (1.5% at 4096, nothing clear elsewhere): not kept. Next to try, if anything: the
   inputs staged in LDS so that their loads can be issued ahead, a larger rewrite of the loop.
+- A single token's hyper-connection step (2026-12-29, branch `hc-token`), three cards, Qwen4. With `PULSAR_EVENTS` a
+  token's 81 steps were `hc_combine` 9.9 us, the down product (320 x 8192, 2.8 MB) 19.3 and `hc_up_8_1` (2.2 MB) 20.4.
+  Kept: `hc_up` on two waves a stream for one token as for windows (`hc_halves`), and `hc_step_8_1`, the combine, the
+  down product and `hc_up` in one launch of 32 blocks with two grid barriers (`grid_bar`: a count that only grows; all
+  32 blocks must be resident at once, which 64 compute units give; a barrier gives up after some 0.25 s rather than hang).
+  Its combine sums squares as `hc_combine_1` does, so `compare --paths-only` prints the same to the bit with the step and
+  with the three kernels. Not for the last layer's Q5_K step, whose inject is a matrix of its own. Writing 128 / 1024 /
+  4096: 70.7 / 68.9 / 64.7 against 69.1 / 67.4 / 63.5 on main (two rounds each); reading the same; Flash-Next the same.
+  Alone, on random weights: the three kernels 25.0 us back to back, the step 23.1 (down some 12, up 9.4, combine 1.7,
+  launch and barriers 4.5); a kernel boundary costs only some 1 us more than a grid barrier. Dropped, all slower: the down
+  product on 16 waves (`mf`, 19.3 to 32 us a launch; writing 69 to 64.5); its columns cut into 2, 4 or 8 parts that `hc_up`
+  adds (writing 68.6 / 68.0 / 65.6 at 128 against 69.3); the up weights touched into L2 by the 12 blocks idle during the
+  down product (22.1 us alone, but writing 0.5 tokens/s slower) and the down weights during the combine (26.2 us; touching
+  a word of every 64 bytes takes as long as reading them all). What is left is memory latency: bursts of 2 to 3 MB come
+  at some 250 to 280 GB/s, so these steps are near their floor.
 - Smaller ones: copying that goes on after a break with 2 matching tokens, and carries a renamed word into later copies; a
   layer's router, experts and sum in one kernel; HIP graphs (1 to 2%); several requests' tokens in one pass, for serving.
 - Taken: the updated draft layer for Qwen4, and copying that also searches the prompt without its line numbers (README).
